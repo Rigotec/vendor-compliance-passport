@@ -18,6 +18,10 @@ import {
   Bell,
   Download,
   FileText,
+  History,
+  FileSpreadsheet,
+  Scale,
+  Check,
 } from "lucide-react";
 
 // ---- Design tokens -----------------------------------------------------
@@ -46,6 +50,9 @@ const DOC_TYPES = [
   "Cold Chain / Storage Certification",
   "Safety Certification",
   "Anti-Bribery Attestation",
+  "AML / KYC Policy",
+  "Beneficial Ownership Declaration",
+  "Sanctions & PEP Screening Report",
 ];
 
 const CATEGORIES = [
@@ -83,6 +90,7 @@ function docStatus(doc) {
 
 function vendorStatus(vendor) {
   if (!vendor.documents.length) return "incomplete";
+  if (vendor.documents.some((d) => d.reviewStatus === "rejected")) return "expired";
   const statuses = vendor.documents.map(docStatus);
   if (statuses.includes("expired")) return "expired";
   if (statuses.includes("expiring")) return "expiring";
@@ -95,6 +103,71 @@ const STATUS_META = {
   expired: { label: "Non-Compliant", color: STAMP_RED },
   incomplete: { label: "No Records", color: "#8A8272" },
 };
+
+// Tiered expiry alerts: 30 / 15 / 7 days, then expired
+function alertTier(days) {
+  if (days < 0) return { key: "expired", label: "EXPIRED", color: "#E5604F" };
+  if (days <= 7) return { key: "d7", label: "7 DAYS", color: "#E5604F" };
+  if (days <= 15) return { key: "d15", label: "15 DAYS", color: "#E88A3C" };
+  if (days <= 30) return { key: "d30", label: "30 DAYS", color: "#D8BD84" };
+  return null;
+}
+
+// ---- AML (record-keeping and flags; screening itself is done by a human or external provider)
+const AML_RISK = {
+  unrated: { label: "Not rated", color: "#8A8272" },
+  low: { label: "Low", color: STAMP_GREEN },
+  medium: { label: "Medium", color: STAMP_AMBER },
+  high: { label: "High", color: STAMP_RED },
+};
+const SCREEN_STATUS = {
+  not_screened: { label: "Not screened", color: "#8A8272" },
+  clear: { label: "Clear", color: STAMP_GREEN },
+  match: { label: "Match found", color: STAMP_RED },
+};
+
+function amlFlags(v) {
+  const flags = [];
+  const risk = v.amlRisk || "unrated";
+  const pep = v.pepStatus || "not_screened";
+  const sanc = v.sanctionsStatus || "not_screened";
+  if (risk === "high") flags.push({ text: "High AML risk rating", severe: true });
+  if (sanc === "match") flags.push({ text: "Sanctions match", severe: true });
+  if (pep === "match") flags.push({ text: "PEP match", severe: true });
+  if (sanc === "not_screened" || pep === "not_screened") flags.push({ text: "Sanctions / PEP not screened", severe: false });
+  else if (v.amlScreenedAt && daysUntil(v.amlScreenedAt) < -365) flags.push({ text: "Screening older than 12 months", severe: false });
+  if (!(v.beneficialOwners || "").trim()) flags.push({ text: "No beneficial owner declared", severe: false });
+  if (risk === "unrated") flags.push({ text: "Risk not rated", severe: false });
+  return flags;
+}
+
+function csvCell(x) {
+  const t = x === null || x === undefined ? "" : String(x);
+  return `"${t.replace(/"/g, '""')}"`;
+}
+
+// Opens directly in Excel (UTF-8 BOM keeps French accents intact)
+function exportExcel(vendors) {
+  const head = ["Vendor","Country","Category","Contact","Vendor status","AML risk","PEP","Sanctions","Last screened","Beneficial owners","AML flags","Document","Issue date","Expiry date","Days left","Expiry status","Review status","Reviewed by","Reviewed at","File link"];
+  const rows = [head];
+  vendors.forEach((v) => {
+    const base = [v.name, countryMeta(v.country).label, v.category, v.contact, STATUS_META[vendorStatus(v)].label,
+      AML_RISK[v.amlRisk || "unrated"].label, SCREEN_STATUS[v.pepStatus || "not_screened"].label,
+      SCREEN_STATUS[v.sanctionsStatus || "not_screened"].label, v.amlScreenedAt || "", v.beneficialOwners || "",
+      amlFlags(v).map((f) => f.text).join("; ")];
+    if (!v.documents.length) rows.push([...base, "", "", "", "", "", "", "", "", ""]);
+    v.documents.forEach((d) => rows.push([...base, d.type, d.issueDate, d.expiryDate, daysUntil(d.expiryDate),
+      STATUS_META[docStatus(d)].label, d.reviewStatus || "pending", d.reviewedBy || "", d.reviewedAt ? d.reviewedAt.slice(0, 10) : "", d.fileUrl || ""]));
+  });
+  const csv = "\uFEFF" + rows.map((r) => r.map(csvCell).join(",")).join("\r\n");
+  const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `complisure-report-${new Date().toISOString().slice(0, 10)}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
 
 function uid() {
   return Math.random().toString(36).slice(2, 10);
@@ -157,9 +230,11 @@ function seedVendors() {
 }
 
 // ---- Stamp -------------------------------------------------------------
-function Stamp({ doc, onRemove, angle }) {
+function Stamp({ doc, onRemove, onReview, angle }) {
   const status = docStatus(doc);
-  const color = STATUS_META[status].color;
+  const review = doc.reviewStatus || "pending";
+  const color =
+    review === "rejected" ? STAMP_RED : status === "valid" && review === "pending" ? "#8A6D2F" : STATUS_META[status].color;
   const days = daysUntil(doc.expiryDate);
   const sub =
     status === "expired"
@@ -169,6 +244,7 @@ function Stamp({ doc, onRemove, angle }) {
       : `VALID THRU ${doc.expiryDate}`;
 
   return (
+    <div className="flex flex-col items-center gap-2">
     <div
       className="relative group"
       style={{ transform: `rotate(${angle}deg)` }}
@@ -189,7 +265,7 @@ function Stamp({ doc, onRemove, angle }) {
           {doc.type.toUpperCase()}
         </div>
         <div style={{ fontSize: 15, fontWeight: 800, letterSpacing: 1.5, margin: "4px 0" }}>
-          {status === "valid" ? "APPROVED" : status === "expiring" ? "RENEW" : "EXPIRED"}
+          {review === "rejected" ? "REJECTED" : status === "expired" ? "EXPIRED" : status === "expiring" ? "RENEW" : review === "approved" ? "APPROVED" : "UNVERIFIED"}
         </div>
         <div style={{ fontSize: 8, letterSpacing: 0.5 }}>{sub}</div>
         {doc.fileUrl && (
@@ -213,6 +289,25 @@ function Stamp({ doc, onRemove, angle }) {
       >
         <X size={12} color={PAPER} />
       </button>
+    </div>
+    <div className="text-center" style={{ fontFamily: DATA_FONT, fontSize: 9, color: "#6B6250", maxWidth: 148 }}>
+      {review === "pending" ? (
+        <div className="no-print flex gap-1 justify-center">
+          <button onClick={() => onReview("approved")} className="flex items-center gap-1 px-2 py-1 rounded" style={{ backgroundColor: STAMP_GREEN, color: "#fff" }}>
+            <Check size={10} /> APPROVE
+          </button>
+          <button onClick={() => onReview("rejected")} className="flex items-center gap-1 px-2 py-1 rounded" style={{ backgroundColor: STAMP_RED, color: "#fff" }}>
+            <X size={10} /> REJECT
+          </button>
+        </div>
+      ) : (
+        <>
+          <div>{review === "approved" ? "VERIFIED" : "REJECTED"} BY {(doc.reviewedBy || "").split("@")[0].toUpperCase()}</div>
+          <div>{doc.reviewedAt ? doc.reviewedAt.slice(0, 10) : ""}</div>
+          <button onClick={() => onReview("pending")} className="no-print underline mt-1">reopen review</button>
+        </>
+      )}
+    </div>
     </div>
   );
 }
@@ -401,7 +496,99 @@ function ConfirmDialog({ title, message, confirmLabel, onConfirm, onCancel }) {
   );
 }
 
-function PassportDetail({ vendor, onBack, onAddDocument, onRemoveDocument, onUpdate, onDelete }) {
+function AmlPanel({ vendor, onSave }) {
+  const [editing, setEditing] = useState(false);
+  const [risk, setRisk] = useState(vendor.amlRisk || "unrated");
+  const [owners, setOwners] = useState(vendor.beneficialOwners || "");
+  const [pep, setPep] = useState(vendor.pepStatus || "not_screened");
+  const [sanc, setSanc] = useState(vendor.sanctionsStatus || "not_screened");
+  const [screened, setScreened] = useState(vendor.amlScreenedAt || "");
+  const flags = amlFlags(vendor);
+  const field = { fontFamily: DATA_FONT, fontSize: 12, border: `1px solid ${GOLD}`, backgroundColor: "#fff", padding: "4px 6px", width: "100%" };
+  const label = { fontFamily: DATA_FONT, fontSize: 10, color: "#6B6250" };
+
+  function save() {
+    onSave(vendor.id, {
+      amlRisk: risk,
+      beneficialOwners: owners.trim(),
+      pepStatus: pep,
+      sanctionsStatus: sanc,
+      amlScreenedAt: screened || null,
+    });
+    setEditing(false);
+  }
+
+  return (
+    <div className="mt-8 pt-5" style={{ borderTop: `1px dashed ${GOLD}` }}>
+      <div className="flex items-center justify-between mb-3">
+        <span className="flex items-center gap-2" style={{ fontFamily: DATA_FONT, fontSize: 11, letterSpacing: 2, color: "#6B6250" }}>
+          <Scale size={14} /> AML & KYC
+        </span>
+        {!editing && (
+          <button onClick={() => setEditing(true)} className="no-print flex items-center gap-1" style={{ color: GOLD, fontFamily: DATA_FONT, fontSize: 11 }}>
+            <Pencil size={11} /> UPDATE
+          </button>
+        )}
+      </div>
+
+      {editing ? (
+        <div className="space-y-3">
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label style={label}>RISK RATING</label>
+              <select value={risk} onChange={(e) => setRisk(e.target.value)} style={field}>
+                {Object.entries(AML_RISK).map(([k, m]) => <option key={k} value={k}>{m.label}</option>)}
+              </select>
+            </div>
+            <div>
+              <label style={label}>LAST SCREENED</label>
+              <input type="date" value={screened} onChange={(e) => setScreened(e.target.value)} style={field} />
+            </div>
+            <div>
+              <label style={label}>PEP CHECK</label>
+              <select value={pep} onChange={(e) => setPep(e.target.value)} style={field}>
+                {Object.entries(SCREEN_STATUS).map(([k, m]) => <option key={k} value={k}>{m.label}</option>)}
+              </select>
+            </div>
+            <div>
+              <label style={label}>SANCTIONS CHECK</label>
+              <select value={sanc} onChange={(e) => setSanc(e.target.value)} style={field}>
+                {Object.entries(SCREEN_STATUS).map(([k, m]) => <option key={k} value={k}>{m.label}</option>)}
+              </select>
+            </div>
+          </div>
+          <div>
+            <label style={label}>BENEFICIAL OWNERS (name and % held, one per line)</label>
+            <textarea rows={3} value={owners} onChange={(e) => setOwners(e.target.value)} style={field} />
+          </div>
+          <div className="flex gap-2">
+            <button onClick={save} className="px-3 py-1.5 rounded" style={{ backgroundColor: INK, color: PAPER, fontFamily: DATA_FONT, fontSize: 11 }}>SAVE AML RECORD</button>
+            <button onClick={() => setEditing(false)} className="px-3 py-1.5 rounded" style={{ border: `1px solid ${GOLD}`, color: GOLD, fontFamily: DATA_FONT, fontSize: 11 }}>CANCEL</button>
+          </div>
+        </div>
+      ) : (
+        <div className="space-y-2" style={{ fontFamily: DATA_FONT, fontSize: 12, color: INK_TEXT }}>
+          <div><span style={{ color: "#8A8272" }}>RISK — </span><b style={{ color: AML_RISK[vendor.amlRisk || "unrated"].color }}>{AML_RISK[vendor.amlRisk || "unrated"].label}</b></div>
+          <div><span style={{ color: "#8A8272" }}>PEP — </span><b style={{ color: SCREEN_STATUS[vendor.pepStatus || "not_screened"].color }}>{SCREEN_STATUS[vendor.pepStatus || "not_screened"].label}</b>
+            <span style={{ color: "#8A8272" }}> · SANCTIONS — </span><b style={{ color: SCREEN_STATUS[vendor.sanctionsStatus || "not_screened"].color }}>{SCREEN_STATUS[vendor.sanctionsStatus || "not_screened"].label}</b></div>
+          <div><span style={{ color: "#8A8272" }}>LAST SCREENED — </span>{vendor.amlScreenedAt || "—"}</div>
+          <div style={{ whiteSpace: "pre-line" }}><span style={{ color: "#8A8272" }}>OWNERS — </span>{vendor.beneficialOwners || "Not declared"}</div>
+          {flags.length > 0 && (
+            <ul className="mt-2 space-y-1">
+              {flags.map((f) => (
+                <li key={f.text} style={{ color: f.severe ? STAMP_RED : STAMP_AMBER, fontWeight: f.severe ? 700 : 400 }}>
+                  ⚑ {f.text}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function PassportDetail({ vendor, onBack, onAddDocument, onRemoveDocument, onReviewDocument, onSaveAml, onUpdate, onDelete }) {
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -439,7 +626,7 @@ function PassportDetail({ vendor, onBack, onAddDocument, onRemoveDocument, onUpd
       >
         {/* Left page: bio data */}
         <div
-          className="p-8 relative"
+          className="p-8 pb-16 relative"
           style={{
             backgroundColor: PAPER,
             backgroundImage: `repeating-linear-gradient(0deg, transparent, transparent 27px, ${PAPER_LINE} 28px)`,
@@ -511,6 +698,8 @@ function PassportDetail({ vendor, onBack, onAddDocument, onRemoveDocument, onUpd
                   <Pencil size={13} /> EDIT
                 </button>
               </div>
+
+              <AmlPanel key={vendor.id + (vendor.amlScreenedAt || "") + (vendor.amlRisk || "")} vendor={vendor} onSave={onSaveAml} />
             </>
           )}
 
@@ -576,6 +765,7 @@ function PassportDetail({ vendor, onBack, onAddDocument, onRemoveDocument, onUpd
                 doc={doc}
                 angle={angles[i] || 0}
                 onRemove={() => setConfirmDocId(doc.id)}
+                onReview={(st) => onReviewDocument(vendor.id, doc.id, st)}
               />
             ))}
           </div>
@@ -630,6 +820,11 @@ function VendorCover({ vendor, onOpen }) {
           <span style={{ fontSize: 16 }} title={countryMeta(vendor.country).label}>
             {countryMeta(vendor.country).flag}
           </span>
+          {amlFlags(vendor).some((f) => f.severe) && (
+            <span title="AML flag" style={{ fontFamily: DATA_FONT, fontSize: 9, fontWeight: 700, color: "#E5604F", border: "1px solid #E5604F", borderRadius: 4, padding: "0 4px" }}>
+              AML
+            </span>
+          )}
           <span
             className="w-2.5 h-2.5 rounded-full"
             style={{ backgroundColor: meta.color }}
@@ -976,7 +1171,7 @@ export default function VendorCompliancePassport() {
   async function loadVendors() {
     const { data, error } = await supabase
       .from("vendors")
-      .select("id, name, category, country, contact, member_since, documents(id, type, issue_date, expiry_date, file_url)")
+      .select("id, name, category, country, contact, member_since, aml_risk, beneficial_owners, pep_status, sanctions_status, aml_screened_at, documents(id, type, issue_date, expiry_date, file_url, review_status, reviewed_by, reviewed_at)")
       .order("created_at", { ascending: true });
 
     if (error) {
@@ -992,12 +1187,20 @@ export default function VendorCompliancePassport() {
       country: v.country,
       contact: v.contact,
       memberSince: v.member_since,
+      amlRisk: v.aml_risk,
+      beneficialOwners: v.beneficial_owners,
+      pepStatus: v.pep_status,
+      sanctionsStatus: v.sanctions_status,
+      amlScreenedAt: v.aml_screened_at,
       documents: (v.documents || []).map((d) => ({
         id: d.id,
         type: d.type,
         issueDate: d.issue_date,
         expiryDate: d.expiry_date,
         fileUrl: d.file_url,
+        reviewStatus: d.review_status,
+        reviewedBy: d.reviewed_by,
+        reviewedAt: d.reviewed_at,
       })),
     }));
     setVendors(mapped);
@@ -1020,6 +1223,29 @@ export default function VendorCompliancePassport() {
       setOrgId(null);
     }
   }, [session]);
+
+  async function logAudit(action, details) {
+    if (!orgId) return;
+    const { error } = await supabase.from("audit_log").insert({
+      org_id: orgId,
+      actor_email: session?.user?.email || null,
+      action,
+      details,
+    });
+    if (error) console.error("Audit log write failed:", error);
+  }
+
+  async function openAudit() {
+    setShowAudit(true);
+    setAuditRows(null);
+    const { data, error } = await supabase
+      .from("audit_log")
+      .select("id, actor_email, action, details, created_at")
+      .order("created_at", { ascending: false })
+      .limit(200);
+    if (error) console.error("Failed to load audit log:", error);
+    setAuditRows(data || []);
+  }
 
   async function createVendor(vendor) {
     const { data, error } = await supabase
@@ -1051,6 +1277,7 @@ export default function VendorCompliancePassport() {
         documents: [],
       },
     ]);
+    logAudit("VENDOR_CREATED", `${data.name} (${countryMeta(data.country).label})`);
   }
 
   async function updateVendor(id, updates) {
@@ -1078,6 +1305,51 @@ export default function VendorCompliancePassport() {
           : v
       )
     );
+    logAudit("VENDOR_UPDATED", data.name);
+  }
+
+  async function saveAml(id, a) {
+    const { error } = await supabase
+      .from("vendors")
+      .update({
+        aml_risk: a.amlRisk,
+        beneficial_owners: a.beneficialOwners,
+        pep_status: a.pepStatus,
+        sanctions_status: a.sanctionsStatus,
+        aml_screened_at: a.amlScreenedAt,
+      })
+      .eq("id", id);
+    if (error) {
+      console.error("Failed to save AML record:", error);
+      return;
+    }
+    setVendors((vs) => vs.map((v) => (v.id === id ? { ...v, ...a } : v)));
+    const v = vendors.find((x) => x.id === id);
+    logAudit("AML_UPDATED", `${v?.name} — risk ${a.amlRisk}, PEP ${a.pepStatus}, sanctions ${a.sanctionsStatus}`);
+  }
+
+  async function reviewDocument(vendorId, docId, status) {
+    const reviewedBy = status === "pending" ? null : session?.user?.email || "unknown";
+    const reviewedAt = status === "pending" ? null : new Date().toISOString();
+    const { error } = await supabase
+      .from("documents")
+      .update({ review_status: status, reviewed_by: reviewedBy, reviewed_at: reviewedAt })
+      .eq("id", docId);
+    if (error) {
+      console.error("Failed to review document:", error);
+      return;
+    }
+    const v = vendors.find((x) => x.id === vendorId);
+    const d = v?.documents.find((x) => x.id === docId);
+    setVendors((vs) =>
+      vs.map((x) =>
+        x.id === vendorId
+          ? { ...x, documents: x.documents.map((y) => (y.id === docId ? { ...y, reviewStatus: status, reviewedBy, reviewedAt } : y)) }
+          : x
+      )
+    );
+    const action = status === "approved" ? "DOCUMENT_APPROVED" : status === "rejected" ? "DOCUMENT_REJECTED" : "DOCUMENT_REVIEW_REOPENED";
+    logAudit(action, `${v?.name} — ${d?.type}`);
   }
 
   async function addDocument(vendorId, doc) {
@@ -1105,15 +1377,19 @@ export default function VendorCompliancePassport() {
               ...v,
               documents: [
                 ...v.documents,
-                { id: data.id, type: data.type, issueDate: data.issue_date, expiryDate: data.expiry_date, fileUrl: data.file_url },
+                { id: data.id, type: data.type, issueDate: data.issue_date, expiryDate: data.expiry_date, fileUrl: data.file_url, reviewStatus: data.review_status || "pending", reviewedBy: null, reviewedAt: null },
               ],
             }
           : v
       )
     );
+    const vv = vendors.find((x) => x.id === vendorId);
+    logAudit("DOCUMENT_ADDED", `${vv?.name} — ${data.type} (expires ${data.expiry_date})`);
   }
 
   async function removeDocument(docId) {
+    const owner = vendors.find((v) => v.documents.some((d) => d.id === docId));
+    const removed = owner?.documents.find((d) => d.id === docId);
     const { error } = await supabase.from("documents").delete().eq("id", docId);
     if (error) {
       console.error("Failed to remove document:", error);
@@ -1122,9 +1398,11 @@ export default function VendorCompliancePassport() {
     setVendors((vs) =>
       vs.map((v) => ({ ...v, documents: v.documents.filter((d) => d.id !== docId) }))
     );
+    logAudit("DOCUMENT_REMOVED", `${owner?.name} — ${removed?.type}`);
   }
 
   async function deleteVendor(id) {
+    const gone = vendors.find((v) => v.id === id);
     const { error } = await supabase.from("vendors").delete().eq("id", id);
     if (error) {
       console.error("Failed to delete vendor:", error);
@@ -1132,6 +1410,7 @@ export default function VendorCompliancePassport() {
     }
     setVendors((vs) => vs.filter((v) => v.id !== id));
     setSelectedId(null);
+    logAudit("VENDOR_DELETED", gone?.name);
   }
 
   const selected = vendors.find((v) => v.id === selectedId);
@@ -1154,13 +1433,18 @@ export default function VendorCompliancePassport() {
     vendors.forEach((v) => {
       v.documents.forEach((d) => {
         const days = daysUntil(d.expiryDate);
-        if (days <= 30) list.push({ vendorName: v.name, vendorId: v.id, ...d, daysLeft: days });
+        if (days <= 30) list.push({ vendorName: v.name, vendorId: v.id, ...d, daysLeft: days, tier: alertTier(days) });
       });
     });
     return list.sort((a, b) => a.daysLeft - b.daysLeft);
   }, [vendors]);
 
   const [showReminders, setShowReminders] = useState(true);
+  const [showAudit, setShowAudit] = useState(false);
+  const [auditRows, setAuditRows] = useState(null);
+
+  const pendingReviewCount = vendors.reduce((n, v) => n + v.documents.filter((d) => (d.reviewStatus || "pending") === "pending").length, 0);
+  const amlFlagged = vendors.filter((v) => amlFlags(v).some((f) => f.severe));
 
   if (session === undefined) {
     return (
@@ -1215,7 +1499,21 @@ export default function VendorCompliancePassport() {
               className="no-print flex items-center gap-1 px-3 py-1.5 rounded"
               style={{ border: `1px solid ${GOLD}`, color: GOLD, fontFamily: DATA_FONT, fontSize: 11 }}
             >
-              <Download size={13} /> EXPORT REPORT
+              <Download size={13} /> PDF REPORT
+            </button>
+            <button
+              onClick={() => exportExcel(vendors)}
+              className="no-print flex items-center gap-1 px-3 py-1.5 rounded"
+              style={{ border: `1px solid ${GOLD}`, color: GOLD, fontFamily: DATA_FONT, fontSize: 11 }}
+            >
+              <FileSpreadsheet size={13} /> EXCEL
+            </button>
+            <button
+              onClick={openAudit}
+              className="no-print flex items-center gap-1 px-3 py-1.5 rounded"
+              style={{ border: `1px solid ${GOLD}`, color: GOLD, fontFamily: DATA_FONT, fontSize: 11 }}
+            >
+              <History size={13} /> AUDIT LOG
             </button>
             <button
               onClick={() => supabase.auth.signOut()}
@@ -1247,6 +1545,7 @@ export default function VendorCompliancePassport() {
                       <ul className="mt-2 space-y-1">
                         {urgentDocs.slice(0, 5).map((d) => (
                           <li key={d.id} style={{ fontFamily: DATA_FONT, fontSize: 11, color: "#D8BD84" }}>
+                            <span style={{ color: d.tier.color, fontWeight: 700 }}>[{d.tier.label}]</span>{" "}
                             <button onClick={() => setSelectedId(d.vendorId)} className="underline">
                               {d.vendorName}
                             </button>
@@ -1271,6 +1570,21 @@ export default function VendorCompliancePassport() {
                     <X size={15} />
                   </button>
                 </div>
+              </div>
+            )}
+
+            {(pendingReviewCount > 0 || amlFlagged.length > 0) && (
+              <div className="flex flex-wrap gap-4 mb-6" style={{ fontFamily: DATA_FONT, fontSize: 11 }}>
+                {pendingReviewCount > 0 && (
+                  <span style={{ color: GOLD_LIGHT }}>
+                    {pendingReviewCount} document{pendingReviewCount === 1 ? "" : "s"} awaiting verification
+                  </span>
+                )}
+                {amlFlagged.length > 0 && (
+                  <span style={{ color: "#E5604F" }}>
+                    ⚑ AML flag: {amlFlagged.map((v) => v.name).join(", ")}
+                  </span>
+                )}
               </div>
             )}
 
@@ -1406,9 +1720,47 @@ export default function VendorCompliancePassport() {
             onBack={() => setSelectedId(null)}
             onAddDocument={addDocument}
             onRemoveDocument={removeDocument}
+            onReviewDocument={reviewDocument}
+            onSaveAml={saveAml}
             onUpdate={updateVendor}
             onDelete={deleteVendor}
           />
+        )}
+
+        {showAudit && (
+          <div className="no-print fixed inset-0 z-50 flex items-center justify-center p-4" style={{ backgroundColor: "rgba(0,0,0,0.6)" }}>
+            <div className="rounded-xl w-full max-w-3xl max-h-[85vh] flex flex-col" style={{ backgroundColor: PAPER, border: `1px solid ${GOLD}` }}>
+              <div className="flex items-center justify-between p-5" style={{ borderBottom: `1px solid ${PAPER_LINE}` }}>
+                <h3 style={{ fontFamily: DISPLAY_FONT, fontSize: 20, color: INK_TEXT }}>Audit log</h3>
+                <button onClick={() => setShowAudit(false)} aria-label="Close"><X size={18} color={INK_TEXT} /></button>
+              </div>
+              <div className="overflow-y-auto p-5">
+                {auditRows === null ? (
+                  <p style={{ fontFamily: DATA_FONT, fontSize: 12, color: "#6B6250" }}>Loading…</p>
+                ) : auditRows.length === 0 ? (
+                  <p style={{ fontFamily: DATA_FONT, fontSize: 12, color: "#6B6250" }}>No activity recorded yet. Approvals, uploads and edits will appear here.</p>
+                ) : (
+                  <table className="w-full text-left" style={{ fontFamily: DATA_FONT, fontSize: 11, color: INK_TEXT }}>
+                    <thead>
+                      <tr style={{ color: "#8A8272" }}>
+                        <th className="pb-2 pr-3">When</th><th className="pb-2 pr-3">Who</th><th className="pb-2 pr-3">Action</th><th className="pb-2">Details</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {auditRows.map((r) => (
+                        <tr key={r.id} style={{ borderTop: `1px solid ${PAPER_LINE}` }}>
+                          <td className="py-2 pr-3 whitespace-nowrap">{new Date(r.created_at).toLocaleString()}</td>
+                          <td className="py-2 pr-3">{r.actor_email || "—"}</td>
+                          <td className="py-2 pr-3 whitespace-nowrap font-bold">{r.action}</td>
+                          <td className="py-2">{r.details}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            </div>
+          </div>
         )}
       </div>
     </div>
