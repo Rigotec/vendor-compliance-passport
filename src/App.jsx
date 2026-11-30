@@ -1,5 +1,10 @@
 import { useState, useEffect, useMemo } from "react";
 import { supabase } from "./supabaseClient";
+import { Capacitor } from "@capacitor/core";
+import { Filesystem, Directory } from "@capacitor/filesystem";
+import { Share } from "@capacitor/share";
+import { jsPDF } from "jspdf";
+import autoTable from "jspdf-autotable";
 import {
   Search,
   Plus,
@@ -161,12 +166,166 @@ function exportExcel(vendors) {
   });
   const csv = "\uFEFF" + rows.map((r) => r.map(csvCell).join(",")).join("\r\n");
   const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+  return deliverFile(`complisure-report-${new Date().toISOString().slice(0, 10)}.csv`, blob);
+}
+
+// ---- File delivery: normal download on the web, share sheet inside the Android app
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onloadend = () => resolve(String(r.result).split(",")[1]);
+    r.onerror = reject;
+    r.readAsDataURL(blob);
+  });
+}
+
+async function deliverFile(filename, blob) {
+  if (Capacitor.isNativePlatform()) {
+    const data = await blobToBase64(blob);
+    const saved = await Filesystem.writeFile({ path: filename, data, directory: Directory.Cache });
+    await Share.share({ title: filename, url: saved.uri, dialogTitle: `Save or send ${filename}` });
+    return;
+  }
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
-  a.download = `complisure-report-${new Date().toISOString().slice(0, 10)}.csv`;
+  a.download = filename;
   document.body.appendChild(a);
   a.click();
   a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+async function runExport(fn) {
+  try {
+    await fn();
+  } catch (e) {
+    const msg = String(e?.message || e);
+    if (!/cancel/i.test(msg)) alert(`Export failed: ${msg}`);
+  }
+}
+
+function pdfHeader(doc, title, subtitle) {
+  doc.setFillColor(16, 35, 63);
+  doc.rect(0, 0, 210, 22, "F");
+  doc.setTextColor(241, 236, 221);
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(16);
+  doc.text("CompliSure", 14, 14);
+  doc.setFont("helvetica", "normal");
+  doc.setFontSize(9);
+  doc.text(subtitle, 196, 14, { align: "right" });
+  doc.setTextColor(42, 32, 19);
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(14);
+  doc.text(title, 14, 34);
+  doc.setFont("helvetica", "normal");
+}
+
+function docTableRows(v) {
+  return v.documents.map((d) => [
+    d.type,
+    d.issueDate || "",
+    d.expiryDate || "",
+    String(daysUntil(d.expiryDate)),
+    STATUS_META[docStatus(d)].label,
+    (d.reviewStatus || "pending").toUpperCase() + (d.reviewedBy ? ` (${d.reviewedBy.split("@")[0]})` : ""),
+  ]);
+}
+
+const PDF_TABLE_STYLE = {
+  styles: { fontSize: 8, cellPadding: 2 },
+  headStyles: { fillColor: [16, 35, 63], textColor: [241, 236, 221] },
+  alternateRowStyles: { fillColor: [247, 243, 232] },
+};
+
+async function exportReportPdf(vendors) {
+  const doc = new jsPDF({ unit: "mm", format: "a4" });
+  const today = new Date().toISOString().slice(0, 10);
+  pdfHeader(doc, "Vendor compliance report", `Generated ${today}`);
+
+  const c = { valid: 0, expiring: 0, expired: 0, incomplete: 0 };
+  vendors.forEach((v) => c[vendorStatus(v)]++);
+  doc.setFontSize(9);
+  doc.text(
+    `${vendors.length} vendors: ${c.valid} in good standing, ${c.expiring} renewal due, ${c.expired} non-compliant, ${c.incomplete} no records`,
+    14,
+    41
+  );
+
+  autoTable(doc, {
+    ...PDF_TABLE_STYLE,
+    startY: 46,
+    head: [["Vendor", "Country", "Category", "Status", "AML flags"]],
+    body: vendors.map((v) => [
+      v.name,
+      countryMeta(v.country).label,
+      v.category,
+      STATUS_META[vendorStatus(v)].label,
+      amlFlags(v).map((f) => f.text).join("; ") || "None",
+    ]),
+  });
+
+  vendors.forEach((v) => {
+    if (!v.documents.length) return;
+    const y = doc.lastAutoTable.finalY + 8;
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(10);
+    if (y > 270) doc.addPage();
+    doc.text(v.name, 14, y > 270 ? 20 : y);
+    autoTable(doc, {
+      ...PDF_TABLE_STYLE,
+      startY: (y > 270 ? 20 : y) + 2,
+      head: [["Document", "Issued", "Expires", "Days left", "Expiry status", "Review"]],
+      body: docTableRows(v),
+    });
+  });
+
+  return deliverFile(`complisure-report-${today}.pdf`, doc.output("blob"));
+}
+
+async function exportPassportPdf(vendor) {
+  const doc = new jsPDF({ unit: "mm", format: "a4" });
+  const today = new Date().toISOString().slice(0, 10);
+  pdfHeader(doc, vendor.name, `Vendor passport - ${today}`);
+
+  doc.setFontSize(10);
+  const lines = [
+    `Country: ${countryMeta(vendor.country).label}`,
+    `Category: ${vendor.category}`,
+    `Contact: ${vendor.contact || "-"}`,
+    `Passport issued: ${vendor.memberSince || "-"}`,
+    `Standing: ${STATUS_META[vendorStatus(vendor)].label}`,
+    `AML risk: ${AML_RISK[vendor.amlRisk || "unrated"].label}   PEP: ${SCREEN_STATUS[vendor.pepStatus || "not_screened"].label}   Sanctions: ${SCREEN_STATUS[vendor.sanctionsStatus || "not_screened"].label}`,
+    `Last screened: ${vendor.amlScreenedAt || "-"}`,
+    `Beneficial owners: ${(vendor.beneficialOwners || "Not declared").replace(/\n/g, ", ")}`,
+  ];
+  let y = 42;
+  lines.forEach((t) => {
+    const wrapped = doc.splitTextToSize(t, 180);
+    doc.text(wrapped, 14, y);
+    y += 5.5 * wrapped.length;
+  });
+  const flags = amlFlags(vendor);
+  if (flags.length) {
+    y += 2;
+    doc.setFont("helvetica", "bold");
+    doc.text("AML flags", 14, y);
+    doc.setFont("helvetica", "normal");
+    flags.forEach((f) => {
+      y += 5.5;
+      doc.text(`- ${f.text}`, 18, y);
+    });
+  }
+
+  autoTable(doc, {
+    ...PDF_TABLE_STYLE,
+    startY: y + 8,
+    head: [["Document", "Issued", "Expires", "Days left", "Expiry status", "Review"]],
+    body: vendor.documents.length ? docTableRows(vendor) : [["No documents on file", "", "", "", "", ""]],
+  });
+
+  const safe = vendor.name.replace(/[^a-z0-9]+/gi, "-").replace(/^-|-$/g, "").toLowerCase();
+  return deliverFile(`passport-${safe}-${today}.pdf`, doc.output("blob"));
 }
 
 function uid() {
@@ -612,7 +771,7 @@ function PassportDetail({ vendor, onBack, onAddDocument, onRemoveDocument, onRev
           <ChevronLeft size={16} /> ALL VENDORS
         </button>
         <button
-          onClick={() => window.print()}
+          onClick={() => runExport(() => exportPassportPdf(vendor))}
           className="flex items-center gap-1 px-3 py-1.5 rounded text-sm"
           style={{ border: `1px solid ${GOLD_LIGHT}`, color: GOLD_LIGHT, fontFamily: DATA_FONT, fontSize: 11 }}
         >
@@ -1486,23 +1645,23 @@ export default function VendorCompliancePassport() {
       `}</style>
       <div className="max-w-6xl mx-auto px-5 py-8 print-area">
         {/* Header */}
-        <div className="flex items-center justify-between mb-1">
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-1">
           <div className="flex items-center gap-3">
             <ShieldCheck size={26} color={GOLD} />
             <h1 style={{ fontFamily: DISPLAY_FONT, color: PAPER, fontSize: 30 }}>
               CompliSure
             </h1>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
-              onClick={() => window.print()}
+              onClick={() => runExport(() => exportReportPdf(vendors))}
               className="no-print flex items-center gap-1 px-3 py-1.5 rounded"
               style={{ border: `1px solid ${GOLD}`, color: GOLD, fontFamily: DATA_FONT, fontSize: 11 }}
             >
               <Download size={13} /> PDF REPORT
             </button>
             <button
-              onClick={() => exportExcel(vendors)}
+              onClick={() => runExport(() => exportExcel(vendors))}
               className="no-print flex items-center gap-1 px-3 py-1.5 rounded"
               style={{ border: `1px solid ${GOLD}`, color: GOLD, fontFamily: DATA_FONT, fontSize: 11 }}
             >
