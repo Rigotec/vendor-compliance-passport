@@ -83,6 +83,15 @@ const decode = (s) => s.replace(/<!\[CDATA\[(.*?)\]\]>/gs, "$1").replace(/&amp;/
 const tag = (block, name) => { const m = block.match(new RegExp(`<${name}>([\\s\\S]*?)</${name}>`)); return m ? decode(m[1]) : ""; };
 const tagAll = (block, name) => [...block.matchAll(new RegExp(`<${name}>([\\s\\S]*?)</${name}>`, "g"))].map((m) => decode(m[1])).filter(Boolean);
 
+// Date of birth and nationality from a UN <INDIVIDUAL> block
+function unInfo(b) {
+  const dobs = [...b.matchAll(/<INDIVIDUAL_DATE_OF_BIRTH>([\s\S]*?)<\/INDIVIDUAL_DATE_OF_BIRTH>/g)].map((m) => {
+    const d = tag(m[1], "DATE"), y = tag(m[1], "YEAR"), f = tag(m[1], "FROM_YEAR"), t = tag(m[1], "TO_YEAR");
+    return d || y || (f && t ? `${f}-${t}` : f || t);
+  }).filter(Boolean);
+  const nats = [...b.matchAll(/<NATIONALITY>([\s\S]*?)<\/NATIONALITY>/g)].map((m) => tag(m[1], "VALUE")).filter(Boolean);
+  return [dobs.length && `born ${[...new Set(dobs)].slice(0, 3).join(" / ")}`, nats.length && [...new Set(nats)].slice(0, 2).join(", ")].filter(Boolean).join(", ");
+}
 export function parseUN(xml, srcLabel = "UN") {
   const entries = []; let records = 0;
   const dateGenerated = (xml.match(/dateGenerated="([^"]+)"/) || [])[1] || "";
@@ -92,7 +101,7 @@ export function parseUN(xml, srcLabel = "UN") {
       const name = ["FIRST_NAME", "SECOND_NAME", "THIRD_NAME", "FOURTH_NAME"].map((n) => tag(b, n)).filter(Boolean).join(" ");
       const ref = tag(b, "REFERENCE_NUMBER") || tag(b, "DATAID");
       const program = tag(b, "UN_LIST_TYPE");
-      const base = { src: srcLabel, id: ref, type: kind === "ENTITY" ? "Entity" : "Individual", program, name };
+      const base = { src: srcLabel, id: ref, type: kind === "ENTITY" ? "Entity" : "Individual", program, name, info: unInfo(b) };
       if (name) entries.push({ ...base, t: tokens(name), alias: false });
       for (const a of tagAll(b, "ALIAS_NAME")) entries.push({ ...base, matched: a, t: tokens(a), alias: true });
     }
@@ -120,6 +129,12 @@ export function parseFIC(xml) {
   }
   return { entries: entries.filter((e) => e.t.length), records };
 }
+// OFAC remarks look like: "DOB 17 Jul 1964; POB Pyongyang, Korea, North; nationality Korea, North; Gender Male"
+function ofacInfo(remarks) {
+  const get = (re) => [...remarks.matchAll(re)].map((m) => m[1].trim()).filter(Boolean);
+  const dobs = get(/\bDOB ([^;]+)/gi), nats = get(/\bnationality ([^;]+)/gi);
+  return [dobs.length && `born ${[...new Set(dobs)].slice(0, 3).join(" / ")}`, nats.length && [...new Set(nats)].slice(0, 2).join(", ")].filter(Boolean).join(", ");
+}
 export function parseOFAC(sdnCsv, altCsv) {
   const entries = []; const byId = new Map(); let records = 0;
   for (const line of sdnCsv.split(/\r?\n/)) {
@@ -127,7 +142,7 @@ export function parseOFAC(sdnCsv, altCsv) {
     const c = csvLine(line); const id = clean(c[0]); const name = clean(c[1]);
     if (!id || !name) continue;
     records++;
-    const e = { src: "OFAC", id, type: clean(c[2]) || "Entity", program: clean(c[3]), name };
+    const e = { src: "OFAC", id, type: clean(c[2]) || "Entity", program: clean(c[3]), name, info: ofacInfo(clean(c[11])) };
     byId.set(id, e);
     entries.push({ ...e, t: tokens(name), alias: false });
   }
