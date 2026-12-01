@@ -132,7 +132,7 @@ export function parseFIC(xml) {
 // OFAC remarks look like: "DOB 17 Jul 1964; POB Pyongyang, Korea, North; nationality Korea, North; Gender Male"
 function ofacInfo(remarks) {
   const get = (re) => [...remarks.matchAll(re)].map((m) => m[1].trim()).filter(Boolean);
-  const dobs = get(/\bDOB ([^;]+)/gi), nats = get(/\bnationality ([^;]+)/gi);
+  const dobs = get(/\bDOB ([^;]+)/gi), nats = get(/\b(?:nationality|citizen) ([^;]+)/gi);
   return [dobs.length && `born ${[...new Set(dobs)].slice(0, 3).join(" / ")}`, nats.length && [...new Set(nats)].slice(0, 2).join(", ")].filter(Boolean).join(", ");
 }
 export function parseOFAC(sdnCsv, altCsv) {
