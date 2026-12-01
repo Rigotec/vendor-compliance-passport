@@ -99,6 +99,27 @@ export function parseUN(xml, srcLabel = "UN") {
   }
   return { entries: entries.filter((e) => e.t.length), records, dateGenerated };
 }
+// South African FIC list: <Table> = individuals, <Table1> = entities
+const stripQuality = (a) => a.replace(/^\s*(good|low|strong|weak|a\.k\.a\.?|f\.k\.a\.?)\s*,\s*/i, "").trim();
+export function parseFIC(xml) {
+  const entries = []; let records = 0;
+  for (const [block, kind] of [["Table", "Individual"], ["Table1", "Entity"]]) {
+    for (const m of xml.matchAll(new RegExp(`<${block}>([\\s\\S]*?)</${block}>`, "g"))) {
+      const b = m[1];
+      const name = kind === "Individual" ? tag(b, "FullName") : tag(b, "FirstName") || tag(b, "FullName");
+      if (!name) continue;
+      records++;
+      const info = kind === "Individual" ? [tag(b, "IndividualDateOfBirth") && `born ${tag(b, "IndividualDateOfBirth")}`, tag(b, "Nationality")].filter(Boolean).join(", ") : "";
+      const base = { src: "FIC", id: tag(b, "ReferenceNumber"), type: kind, program: "", name, info };
+      entries.push({ ...base, t: tokens(name), alias: false });
+      for (const a of tagAll(b, kind === "Individual" ? "IndividualAlias" : "EntityAlias")) {
+        const alias = stripQuality(a);
+        if (alias) entries.push({ ...base, matched: alias, t: tokens(alias), alias: true });
+      }
+    }
+  }
+  return { entries: entries.filter((e) => e.t.length), records };
+}
 export function parseOFAC(sdnCsv, altCsv) {
   const entries = []; const byId = new Map(); let records = 0;
   for (const line of sdnCsv.split(/\r?\n/)) {
@@ -149,8 +170,8 @@ async function loadLists() {
     else status.OFAC = { ok: false, error: `Only ${p.records} records parsed` };
   } else status.OFAC = { ok: false, error: (sdn.reason || alt.reason).message };
   if (fic.status === "fulfilled") {
-    const p = parseUN(fic.value, "FIC");
-    if (p.records >= MIN_FIC) { status.FIC = { ok: true, records: p.records, listDate: p.dateGenerated }; entries = entries.concat(p.entries); }
+    const p = parseFIC(fic.value);
+    if (p.records >= MIN_FIC) { status.FIC = { ok: true, records: p.records }; entries = entries.concat(p.entries); }
     else status.FIC = { ok: false, error: `Only ${p.records} records parsed (file format not recognised)` };
   } else status.FIC = { ok: false, error: fic.reason.message };
   const result = { at: Date.now(), fetchedAt: new Date().toISOString(), status, entries };
@@ -167,7 +188,7 @@ export function screenNames(names, entries) {
         const score = matchOne(q, e);
         if (!score) continue;
         const key = e.src + e.id;
-        const hit = { list: e.src, id: e.id, name: e.name, type: e.type, program: e.program, matchedOn: e.alias ? e.matched : null, score: Math.round(score * 100) };
+        const hit = { list: e.src, id: e.id, name: e.name, type: e.type, program: e.program, info: e.info || "", matchedOn: e.alias ? e.matched : null, score: Math.round(score * 100) };
         if (!seen.has(key) || seen.get(key).score < hit.score) seen.set(key, hit);
       }
     }

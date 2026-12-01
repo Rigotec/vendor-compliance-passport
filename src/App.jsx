@@ -785,7 +785,7 @@ function AmlPanel({ vendor, onSave, onScreen, screening, screenResult }) {
                   {r.hits.length === 0 ? <span style={{ color: STAMP_GREEN }}>— no match on the sanctions lists</span> : <span style={{ color: STAMP_RED }}>— {r.hits.length} possible match{r.hits.length > 1 ? "es" : ""}</span>}
                   {r.hits.map((h) => (
                     <div key={h.list + h.id} style={{ marginLeft: 10, color: INK_TEXT }}>
-                      ⚑ [{h.list}] {h.name} ({h.type}{h.program ? `, ${h.program}` : ""}){h.matchedOn ? ` — matched alias "${h.matchedOn}"` : ""} · {h.score}%
+                      ⚑ [{h.list}] {h.name} ({h.type}{h.program ? `, ${h.program}` : ""}){h.info ? ` — ${h.info}` : ""}{h.matchedOn ? ` — matched alias "${h.matchedOn}"` : ""} · {h.score}%
                     </div>
                   ))}
                 </div>
