@@ -199,6 +199,11 @@ export default async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
   try {
     if (req.method === "GET") {
+      if (new URL(req.url).searchParams.get("debug") === "fic") {
+        const r = await fetch(FIC_URLS[0], { signal: AbortSignal.timeout(9000), headers: { "User-Agent": "CompliSure/1.0" } });
+        const t = await r.text();
+        return json({ status: r.status, contentType: r.headers.get("content-type"), length: t.length, start: t.slice(0, 1500) });
+      }
       const L = await loadLists();
       return json({ service: "CompliSure sanctions screening", fetchedAt: L.fetchedAt, lists: L.status });
     }
