@@ -202,7 +202,13 @@ export default async (req) => {
       if (new URL(req.url).searchParams.get("debug") === "fic") {
         const r = await fetch(FIC_URLS[0], { signal: AbortSignal.timeout(9000), headers: { "User-Agent": "CompliSure/1.0" } });
         const t = await r.text();
-        return json({ status: r.status, contentType: r.headers.get("content-type"), length: t.length, start: t.slice(0, 1500) });
+        const grab = (re) => [...t.matchAll(re)].map((m) => m[1] ?? m[0]).slice(0, 40);
+        return json({
+          status: r.status, finalUrl: r.url, contentType: r.headers.get("content-type"), length: t.length,
+          hrefs: grab(/href="([^"]+)"/gi), actions: grab(/action="([^"]+)"/gi), srcs: grab(/src="([^"]+)"/gi),
+          inputs: grab(/<(?:input|select|button)[^>]*>/gi), onclicks: grab(/onclick="([^"]+)"/gi),
+          bodyText: t.replace(/<script[\s\S]*?<\/script>/gi, "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 700),
+        });
       }
       const L = await loadLists();
       return json({ service: "CompliSure sanctions screening", fetchedAt: L.fetchedAt, lists: L.status });
