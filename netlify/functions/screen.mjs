@@ -121,11 +121,12 @@ export function parseOFAC(sdnCsv, altCsv) {
 
 // ---------- list loading (cached while the function instance stays warm)
 let cache = null;
-async function getText(urls) {
+const FIC_POST = { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: "" };
+async function getText(urls, opts = {}) {
   let lastErr = "";
   for (const u of urls) {
     try {
-      const r = await fetch(u, { signal: AbortSignal.timeout(9000), headers: { "User-Agent": "CompliSure/1.0" } });
+      const r = await fetch(u, { signal: AbortSignal.timeout(9000), ...opts, headers: { "User-Agent": "CompliSure/1.0", ...(opts.headers || {}) } });
       if (r.ok) return await r.text();
       lastErr = `${u} -> HTTP ${r.status}`;
     } catch (e) { lastErr = `${u} -> ${e.message}`; }
@@ -134,7 +135,7 @@ async function getText(urls) {
 }
 async function loadLists() {
   if (cache && Date.now() - cache.at < CACHE_MS) return cache;
-  const [un, sdn, alt, fic] = await Promise.allSettled([getText(UN_URLS), getText(OFAC_SDN_URLS), getText(OFAC_ALT_URLS), getText(FIC_URLS)]);
+  const [un, sdn, alt, fic] = await Promise.allSettled([getText(UN_URLS), getText(OFAC_SDN_URLS), getText(OFAC_ALT_URLS), getText(FIC_URLS, FIC_POST)]);
   const status = { UN: { ok: false }, OFAC: { ok: false }, FIC: { ok: false } };
   let entries = [];
   if (un.status === "fulfilled") {
@@ -200,15 +201,12 @@ export default async (req) => {
   try {
     if (req.method === "GET") {
       if (new URL(req.url).searchParams.get("debug") === "fic") {
-        const r = await fetch(FIC_URLS[0], { signal: AbortSignal.timeout(9000), headers: { "User-Agent": "CompliSure/1.0" } });
+        const r = await fetch(FIC_URLS[0], { signal: AbortSignal.timeout(9000), ...FIC_POST, headers: { "User-Agent": "CompliSure/1.0", ...FIC_POST.headers } });
         const t = await r.text();
-        const grab = (re) => [...t.matchAll(re)].map((m) => m[1] ?? m[0]).slice(0, 40);
-        return json({
-          status: r.status, finalUrl: r.url, contentType: r.headers.get("content-type"), length: t.length,
-          hrefs: grab(/href="([^"]+)"/gi), actions: grab(/action="([^"]+)"/gi), srcs: grab(/src="([^"]+)"/gi),
-          inputs: grab(/<(?:input|select|button)[^>]*>/gi), onclicks: grab(/onclick="([^"]+)"/gi),
-          bodyText: t.replace(/<script[\s\S]*?<\/script>/gi, "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 700),
-        });
+        const tags = {};
+        for (const m of t.matchAll(/<([A-Za-z_][\w.-]*)[\s>]/g)) tags[m[1]] = (tags[m[1]] || 0) + 1;
+        const top = Object.entries(tags).sort((a, b) => b[1] - a[1]).slice(0, 25);
+        return json({ status: r.status, contentType: r.headers.get("content-type"), length: t.length, start: t.slice(0, 1200), commonTags: top });
       }
       const L = await loadLists();
       return json({ service: "CompliSure sanctions screening", fetchedAt: L.fetchedAt, lists: L.status });
