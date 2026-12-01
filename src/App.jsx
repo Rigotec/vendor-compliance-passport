@@ -128,8 +128,27 @@ const AML_RISK = {
 const SCREEN_STATUS = {
   not_screened: { label: "Not screened", color: "#8A8272" },
   clear: { label: "Clear", color: STAMP_GREEN },
+  review: { label: "Possible match: review", color: STAMP_AMBER },
   match: { label: "Match found", color: STAMP_RED },
 };
+
+// PEP is a self-declaration from the vendor plus a manual check (no automatic PEP data source)
+const PEP_DECL = {
+  none: { label: "Not collected", color: "#8A8272" },
+  declared_no: { label: "Declared: not a PEP", color: STAMP_GREEN },
+  declared_pep: { label: "Declared: is or is linked to a PEP", color: STAMP_RED },
+};
+
+// Sanctions screening runs on a Netlify function (UN + OFAC lists). Absolute URL so it also works inside the Android app.
+const SCREEN_URL = "https://vendorcompliancepassport.netlify.app/.netlify/functions/screen";
+
+// "Name 40%" lines -> names only
+function ownerNames(text) {
+  return (text || "")
+    .split(/\r?\n|;/)
+    .map((l) => l.replace(/\(?\d+([.,]\d+)?\s*%\)?/g, "").replace(/^\s*[-•*]+\s*/, "").replace(/[\s\-–—:,]+$/, "").trim())
+    .filter((l) => l.length > 1);
+}
 
 function amlFlags(v) {
   const flags = [];
@@ -138,9 +157,13 @@ function amlFlags(v) {
   const sanc = v.sanctionsStatus || "not_screened";
   if (risk === "high") flags.push({ text: "High AML risk rating", severe: true });
   if (sanc === "match") flags.push({ text: "Sanctions match", severe: true });
+  if (sanc === "review") flags.push({ text: "Possible sanctions match: review needed", severe: true });
   if (pep === "match") flags.push({ text: "PEP match", severe: true });
-  if (sanc === "not_screened" || pep === "not_screened") flags.push({ text: "Sanctions / PEP not screened", severe: false });
-  else if (v.amlScreenedAt && daysUntil(v.amlScreenedAt) < -365) flags.push({ text: "Screening older than 12 months", severe: false });
+  if (v.pepDeclaration === "declared_pep") flags.push({ text: "Vendor declares a PEP connection", severe: true });
+  if (!v.pepDeclaration || v.pepDeclaration === "none") flags.push({ text: "No PEP self-declaration collected", severe: false });
+  if (sanc === "not_screened") flags.push({ text: "Sanctions not screened", severe: false });
+  if (pep === "not_screened") flags.push({ text: "PEP not checked (manual entry)", severe: false });
+  if (sanc !== "not_screened" && v.amlScreenedAt && daysUntil(v.amlScreenedAt) < -90) flags.push({ text: "Sanctions screening older than 90 days", severe: false });
   if (!(v.beneficialOwners || "").trim()) flags.push({ text: "No beneficial owner declared", severe: false });
   if (risk === "unrated") flags.push({ text: "Risk not rated", severe: false });
   return flags;
@@ -153,11 +176,11 @@ function csvCell(x) {
 
 // Opens directly in Excel (UTF-8 BOM keeps French accents intact)
 function exportExcel(vendors) {
-  const head = ["Vendor","Country","Category","Contact","Vendor status","AML risk","PEP","Sanctions","Last screened","Beneficial owners","AML flags","Document","Issue date","Expiry date","Days left","Expiry status","Review status","Reviewed by","Reviewed at","File link"];
+  const head = ["Vendor","Country","Category","Contact","Vendor status","AML risk","PEP declaration","PEP check","Sanctions","Last screened","Beneficial owners","AML flags","Document","Issue date","Expiry date","Days left","Expiry status","Review status","Reviewed by","Reviewed at","File link"];
   const rows = [head];
   vendors.forEach((v) => {
     const base = [v.name, countryMeta(v.country).label, v.category, v.contact, STATUS_META[vendorStatus(v)].label,
-      AML_RISK[v.amlRisk || "unrated"].label, SCREEN_STATUS[v.pepStatus || "not_screened"].label,
+      AML_RISK[v.amlRisk || "unrated"].label, PEP_DECL[v.pepDeclaration || "none"].label, SCREEN_STATUS[v.pepStatus || "not_screened"].label,
       SCREEN_STATUS[v.sanctionsStatus || "not_screened"].label, v.amlScreenedAt || "", v.beneficialOwners || "",
       amlFlags(v).map((f) => f.text).join("; ")];
     if (!v.documents.length) rows.push([...base, "", "", "", "", "", "", "", "", ""]);
@@ -295,7 +318,7 @@ async function exportPassportPdf(vendor) {
     `Contact: ${vendor.contact || "-"}`,
     `Passport issued: ${vendor.memberSince || "-"}`,
     `Standing: ${STATUS_META[vendorStatus(vendor)].label}`,
-    `AML risk: ${AML_RISK[vendor.amlRisk || "unrated"].label}   PEP: ${SCREEN_STATUS[vendor.pepStatus || "not_screened"].label}   Sanctions: ${SCREEN_STATUS[vendor.sanctionsStatus || "not_screened"].label}`,
+    `AML risk: ${AML_RISK[vendor.amlRisk || "unrated"].label}   PEP declaration: ${PEP_DECL[vendor.pepDeclaration || "none"].label}   PEP check: ${SCREEN_STATUS[vendor.pepStatus || "not_screened"].label}   Sanctions: ${SCREEN_STATUS[vendor.sanctionsStatus || "not_screened"].label}`,
     `Last screened: ${vendor.amlScreenedAt || "-"}`,
     `Beneficial owners: ${(vendor.beneficialOwners || "Not declared").replace(/\n/g, ", ")}`,
   ];
@@ -655,11 +678,13 @@ function ConfirmDialog({ title, message, confirmLabel, onConfirm, onCancel }) {
   );
 }
 
-function AmlPanel({ vendor, onSave }) {
+function AmlPanel({ vendor, onSave, onScreen, screening, screenResult }) {
   const [editing, setEditing] = useState(false);
   const [risk, setRisk] = useState(vendor.amlRisk || "unrated");
   const [owners, setOwners] = useState(vendor.beneficialOwners || "");
   const [pep, setPep] = useState(vendor.pepStatus || "not_screened");
+  const [pepDecl, setPepDecl] = useState(vendor.pepDeclaration || "none");
+  const [pepDeclAt, setPepDeclAt] = useState(vendor.pepDeclaredAt || "");
   const [sanc, setSanc] = useState(vendor.sanctionsStatus || "not_screened");
   const [screened, setScreened] = useState(vendor.amlScreenedAt || "");
   const flags = amlFlags(vendor);
@@ -671,6 +696,8 @@ function AmlPanel({ vendor, onSave }) {
       amlRisk: risk,
       beneficialOwners: owners.trim(),
       pepStatus: pep,
+      pepDeclaration: pepDecl,
+      pepDeclaredAt: pepDecl === "none" ? null : pepDeclAt || new Date().toISOString().slice(0, 10),
       sanctionsStatus: sanc,
       amlScreenedAt: screened || null,
     });
@@ -704,7 +731,17 @@ function AmlPanel({ vendor, onSave }) {
               <input type="date" value={screened} onChange={(e) => setScreened(e.target.value)} style={field} />
             </div>
             <div>
-              <label style={label}>PEP CHECK</label>
+              <label style={label}>PEP SELF-DECLARATION</label>
+              <select value={pepDecl} onChange={(e) => setPepDecl(e.target.value)} style={field}>
+                {Object.entries(PEP_DECL).map(([k, m]) => <option key={k} value={k}>{m.label}</option>)}
+              </select>
+            </div>
+            <div>
+              <label style={label}>DECLARATION DATE</label>
+              <input type="date" value={pepDeclAt} onChange={(e) => setPepDeclAt(e.target.value)} style={field} />
+            </div>
+            <div>
+              <label style={label}>PEP CHECK (manual)</label>
               <select value={pep} onChange={(e) => setPep(e.target.value)} style={field}>
                 {Object.entries(SCREEN_STATUS).map(([k, m]) => <option key={k} value={k}>{m.label}</option>)}
               </select>
@@ -730,8 +767,38 @@ function AmlPanel({ vendor, onSave }) {
           <div><span style={{ color: "#8A8272" }}>RISK — </span><b style={{ color: AML_RISK[vendor.amlRisk || "unrated"].color }}>{AML_RISK[vendor.amlRisk || "unrated"].label}</b></div>
           <div><span style={{ color: "#8A8272" }}>PEP — </span><b style={{ color: SCREEN_STATUS[vendor.pepStatus || "not_screened"].color }}>{SCREEN_STATUS[vendor.pepStatus || "not_screened"].label}</b>
             <span style={{ color: "#8A8272" }}> · SANCTIONS — </span><b style={{ color: SCREEN_STATUS[vendor.sanctionsStatus || "not_screened"].color }}>{SCREEN_STATUS[vendor.sanctionsStatus || "not_screened"].label}</b></div>
+          <div><span style={{ color: "#8A8272" }}>PEP DECLARATION — </span><b style={{ color: PEP_DECL[vendor.pepDeclaration || "none"].color }}>{PEP_DECL[vendor.pepDeclaration || "none"].label}</b>{vendor.pepDeclaredAt ? ` (${vendor.pepDeclaredAt})` : ""}</div>
           <div><span style={{ color: "#8A8272" }}>LAST SCREENED — </span>{vendor.amlScreenedAt || "—"}</div>
           <div style={{ whiteSpace: "pre-line" }}><span style={{ color: "#8A8272" }}>OWNERS — </span>{vendor.beneficialOwners || "Not declared"}</div>
+
+          <div className="no-print pt-2">
+            <button onClick={() => onScreen(vendor)} disabled={screening} className="px-3 py-1.5 rounded" style={{ backgroundColor: INK, color: PAPER, fontFamily: DATA_FONT, fontSize: 11, opacity: screening ? 0.6 : 1 }}>
+              {screening ? "SCREENING…" : "SCREEN SANCTIONS NOW (UN + OFAC + SA FIC)"}
+            </button>
+            <div style={{ color: "#8A8272", fontSize: 10, marginTop: 4 }}>Checks the vendor name and each beneficial owner against the UN, OFAC and South African FIC lists. PEP is a self-declaration plus manual check.</div>
+          </div>
+          {screenResult && screenResult.results && (
+            <div className="no-print mt-2 p-2" style={{ border: `1px dashed ${GOLD}`, fontSize: 11 }}>
+              {screenResult.results.map((r) => (
+                <div key={r.name} className="mb-2">
+                  <b>{r.name}</b>{" "}
+                  {r.hits.length === 0 ? <span style={{ color: STAMP_GREEN }}>— no match on the sanctions lists</span> : <span style={{ color: STAMP_RED }}>— {r.hits.length} possible match{r.hits.length > 1 ? "es" : ""}</span>}
+                  {r.hits.map((h) => (
+                    <div key={h.list + h.id} style={{ marginLeft: 10, color: INK_TEXT }}>
+                      ⚑ [{h.list}] {h.name} ({h.type}{h.program ? `, ${h.program}` : ""}){h.matchedOn ? ` — matched alias "${h.matchedOn}"` : ""} · {h.score}%
+                    </div>
+                  ))}
+                </div>
+              ))}
+              {screenResult.results.some((r) => r.hits.length > 0) && (
+                <div style={{ color: STAMP_AMBER }}>A possible match is not a confirmed match. Compare date of birth and nationality on the official list, then use UPDATE to set the result to Clear or Match found.</div>
+              )}
+              {screenResult.lists && screenResult.lists.FIC && !screenResult.lists.FIC.ok && (
+                <div style={{ color: STAMP_AMBER }}>South African FIC list could not be loaded, so only {screenResult.checked.join(" + ")} were checked.</div>
+              )}
+              <div style={{ color: "#8A8272", marginTop: 4 }}>Lists loaded {new Date(screenResult.fetchedAt).toLocaleString()}</div>
+            </div>
+          )}
           {flags.length > 0 && (
             <ul className="mt-2 space-y-1">
               {flags.map((f) => (
@@ -747,7 +814,7 @@ function AmlPanel({ vendor, onSave }) {
   );
 }
 
-function PassportDetail({ vendor, onBack, onAddDocument, onRemoveDocument, onReviewDocument, onSaveAml, onUpdate, onDelete }) {
+function PassportDetail({ vendor, onBack, onAddDocument, onRemoveDocument, onReviewDocument, onSaveAml, onScreen, screening, screenResult, onUpdate, onDelete }) {
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -858,7 +925,7 @@ function PassportDetail({ vendor, onBack, onAddDocument, onRemoveDocument, onRev
                 </button>
               </div>
 
-              <AmlPanel key={vendor.id + (vendor.amlScreenedAt || "") + (vendor.amlRisk || "")} vendor={vendor} onSave={onSaveAml} />
+              <AmlPanel key={vendor.id + (vendor.amlScreenedAt || "") + (vendor.amlRisk || "")} vendor={vendor} onSave={onSaveAml} onScreen={onScreen} screening={screening} screenResult={screenResult} />
             </>
           )}
 
@@ -1330,7 +1397,7 @@ export default function VendorCompliancePassport() {
   async function loadVendors() {
     const { data, error } = await supabase
       .from("vendors")
-      .select("id, name, category, country, contact, member_since, aml_risk, beneficial_owners, pep_status, sanctions_status, aml_screened_at, documents(id, type, issue_date, expiry_date, file_url, review_status, reviewed_by, reviewed_at)")
+      .select("id, name, category, country, contact, member_since, aml_risk, beneficial_owners, pep_status, pep_declaration, pep_declared_at, sanctions_status, aml_screened_at, documents(id, type, issue_date, expiry_date, file_url, review_status, reviewed_by, reviewed_at)")
       .order("created_at", { ascending: true });
 
     if (error) {
@@ -1349,6 +1416,8 @@ export default function VendorCompliancePassport() {
       amlRisk: v.aml_risk,
       beneficialOwners: v.beneficial_owners,
       pepStatus: v.pep_status,
+      pepDeclaration: v.pep_declaration,
+      pepDeclaredAt: v.pep_declared_at,
       sanctionsStatus: v.sanctions_status,
       amlScreenedAt: v.aml_screened_at,
       documents: (v.documents || []).map((d) => ({
@@ -1474,6 +1543,8 @@ export default function VendorCompliancePassport() {
         aml_risk: a.amlRisk,
         beneficial_owners: a.beneficialOwners,
         pep_status: a.pepStatus,
+        pep_declaration: a.pepDeclaration || "none",
+        pep_declared_at: a.pepDeclaredAt || null,
         sanctions_status: a.sanctionsStatus,
         aml_screened_at: a.amlScreenedAt,
       })
@@ -1485,6 +1556,47 @@ export default function VendorCompliancePassport() {
     setVendors((vs) => vs.map((v) => (v.id === id ? { ...v, ...a } : v)));
     const v = vendors.find((x) => x.id === id);
     logAudit("AML_UPDATED", `${v?.name} — risk ${a.amlRisk}, PEP ${a.pepStatus}, sanctions ${a.sanctionsStatus}`);
+  }
+
+  async function screenVendor(vendor) {
+    setScreeningId(vendor.id);
+    try {
+      const { data: sess } = await supabase.auth.getSession();
+      const names = [vendor.name, ...ownerNames(vendor.beneficialOwners)];
+      const res = await fetch(SCREEN_URL, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${sess?.session?.access_token || ""}`,
+          apikey: supabase.supabaseKey || "",
+        },
+        body: JSON.stringify({ names }),
+      });
+      const out = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(out.error || `Screening service error (${res.status})`);
+      if (!out.complete) {
+        const bad = Object.entries(out.lists || {}).filter(([, s]) => !s.ok).map(([k, s]) => `${k}: ${s.error || "unavailable"}`).join("; ");
+        throw new Error(`Could not load the sanctions lists (${bad}). Nothing was changed.`);
+      }
+      setScreenResults((r) => ({ ...r, [vendor.id]: out }));
+      const hitCount = out.results.reduce((n, r) => n + r.hits.length, 0);
+      const was = vendor.sanctionsStatus;
+      const newStatus = hitCount === 0 ? "clear" : was === "match" ? "match" : "review";
+      await saveAml(vendor.id, {
+        amlRisk: vendor.amlRisk || "unrated",
+        beneficialOwners: vendor.beneficialOwners || "",
+        pepStatus: vendor.pepStatus || "not_screened",
+        pepDeclaration: vendor.pepDeclaration || "none",
+        pepDeclaredAt: vendor.pepDeclaredAt || null,
+        sanctionsStatus: newStatus,
+        amlScreenedAt: new Date().toISOString().slice(0, 10),
+      });
+      logAudit("SANCTIONS_SCREENED", `${vendor.name} — ${names.length} name(s) checked on ${(out.checked || []).join(" + ")} lists, ${hitCount} possible match(es)`);
+    } catch (e) {
+      alert(`Screening failed: ${e.message}`);
+    } finally {
+      setScreeningId(null);
+    }
   }
 
   async function reviewDocument(vendorId, docId, status) {
@@ -1600,6 +1712,8 @@ export default function VendorCompliancePassport() {
 
   const [showReminders, setShowReminders] = useState(true);
   const [showAudit, setShowAudit] = useState(false);
+  const [screeningId, setScreeningId] = useState(null);
+  const [screenResults, setScreenResults] = useState({});
   const [auditRows, setAuditRows] = useState(null);
 
   const pendingReviewCount = vendors.reduce((n, v) => n + v.documents.filter((d) => (d.reviewStatus || "pending") === "pending").length, 0);
@@ -1881,6 +1995,9 @@ export default function VendorCompliancePassport() {
             onRemoveDocument={removeDocument}
             onReviewDocument={reviewDocument}
             onSaveAml={saveAml}
+            onScreen={screenVendor}
+            screening={screeningId === selected.id}
+            screenResult={screenResults[selected.id]}
             onUpdate={updateVendor}
             onDelete={deleteVendor}
           />
