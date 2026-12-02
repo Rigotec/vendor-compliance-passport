@@ -169,7 +169,7 @@ async function getText(urls, opts = {}) {
   }
   throw new Error(lastErr);
 }
-async function loadLists() {
+export async function loadLists() {
   if (cache && Date.now() - cache.at < CACHE_MS) return cache;
   const [un, sdn, alt, fic] = await Promise.allSettled([getText(UN_URLS), getText(OFAC_SDN_URLS), getText(OFAC_ALT_URLS), getText(FIC_URLS, FIC_POST)]);
   const status = { UN: { ok: false }, OFAC: { ok: false }, FIC: { ok: false } };

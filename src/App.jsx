@@ -142,6 +142,15 @@ const PEP_DECL = {
 // Sanctions screening runs on a Netlify function (UN + OFAC lists). Absolute URL so it also works inside the Android app.
 const SCREEN_URL = "https://vendorcompliancepassport.netlify.app/.netlify/functions/screen";
 
+// Same rule as the weekly automatic re-screen: a match someone already cleared stays cleared
+// while the hits are unchanged; a confirmed match is never cleared automatically.
+function decideSanctionsStatus(prev, keys, prevKeys) {
+  if (!keys) return prev === "match" ? "review" : "clear";
+  if (prev === "match") return "match";
+  if (prev === "clear" && keys === (prevKeys || "")) return "clear";
+  return "review";
+}
+
 // "Name 40%" lines -> names only
 function ownerNames(text) {
   return (text || "")
@@ -1397,7 +1406,7 @@ export default function VendorCompliancePassport() {
   async function loadVendors() {
     const { data, error } = await supabase
       .from("vendors")
-      .select("id, name, category, country, contact, member_since, aml_risk, beneficial_owners, pep_status, pep_declaration, pep_declared_at, sanctions_status, aml_screened_at, documents(id, type, issue_date, expiry_date, file_url, review_status, reviewed_by, reviewed_at)")
+      .select("id, name, category, country, contact, member_since, aml_risk, beneficial_owners, pep_status, pep_declaration, pep_declared_at, sanctions_status, sanctions_hits, aml_screened_at, documents(id, type, issue_date, expiry_date, file_url, review_status, reviewed_by, reviewed_at)")
       .order("created_at", { ascending: true });
 
     if (error) {
@@ -1416,6 +1425,7 @@ export default function VendorCompliancePassport() {
       amlRisk: v.aml_risk,
       beneficialOwners: v.beneficial_owners,
       pepStatus: v.pep_status,
+      sanctionsHits: v.sanctions_hits,
       pepDeclaration: v.pep_declaration,
       pepDeclaredAt: v.pep_declared_at,
       sanctionsStatus: v.sanctions_status,
@@ -1543,6 +1553,7 @@ export default function VendorCompliancePassport() {
         aml_risk: a.amlRisk,
         beneficial_owners: a.beneficialOwners,
         pep_status: a.pepStatus,
+        ...(a.sanctionsHits !== undefined ? { sanctions_hits: a.sanctionsHits } : {}),
         pep_declaration: a.pepDeclaration || "none",
         pep_declared_at: a.pepDeclaredAt || null,
         sanctions_status: a.sanctionsStatus,
@@ -1580,8 +1591,8 @@ export default function VendorCompliancePassport() {
       }
       setScreenResults((r) => ({ ...r, [vendor.id]: out }));
       const hitCount = out.results.reduce((n, r) => n + r.hits.length, 0);
-      const was = vendor.sanctionsStatus;
-      const newStatus = hitCount === 0 ? "clear" : was === "match" ? "match" : "review";
+      const hitKeys = [...new Set(out.results.flatMap((r) => r.hits.map((h) => `${h.list}:${h.id}`)))].sort().join("|");
+      const newStatus = decideSanctionsStatus(vendor.sanctionsStatus || "not_screened", hitKeys, vendor.sanctionsHits);
       await saveAml(vendor.id, {
         amlRisk: vendor.amlRisk || "unrated",
         beneficialOwners: vendor.beneficialOwners || "",
@@ -1589,6 +1600,7 @@ export default function VendorCompliancePassport() {
         pepDeclaration: vendor.pepDeclaration || "none",
         pepDeclaredAt: vendor.pepDeclaredAt || null,
         sanctionsStatus: newStatus,
+        sanctionsHits: hitKeys,
         amlScreenedAt: new Date().toISOString().slice(0, 10),
       });
       logAudit("SANCTIONS_SCREENED", `${vendor.name} — ${names.length} name(s) checked on ${(out.checked || []).join(" + ")} lists, ${hitCount} possible match(es)`);
