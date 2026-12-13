@@ -58,6 +58,10 @@ const DOC_TYPES = [
   "AML / KYC Policy",
   "Beneficial Ownership Declaration",
   "Sanctions & PEP Screening Report",
+  "Director ID / Appointment Evidence",
+  "Tax Compliance Status (SARS TCS / DGI)",
+  "Business / Industry Licence",
+  "Insurance Policy (Liability / Cover)",
 ];
 
 const CATEGORIES = [
@@ -178,6 +182,80 @@ function amlFlags(v) {
   return flags;
 }
 
+// ---- CompliSure 360: eight verification modules per vendor ------------------
+// Sanctions and PEP are driven by the AML panel. The other six are verified by a person
+// (registry lookup, certificate check) and CompliSure keeps the evidence, reference and expiry.
+const MODULES = [
+  { key: "identity", name: "Company identity", what: "Registration, legal name, status and country", docTypes: ["RCCM Business Registration"],
+    where: { ZA: "CIPC company search: registration number, legal name, status", CD: "RCCM extract / Guichet Unique: registration number, legal name, status" } },
+  { key: "directors", name: "Directors", what: "Names, appointments and identity evidence", docTypes: ["Director ID / Appointment Evidence"],
+    where: { ZA: "CIPC director records plus a copy of each director's ID", CD: "Statuts / RCCM plus a copy of each director's ID" } },
+  { key: "ownership", name: "Beneficial ownership", what: "Individuals who ultimately own or control the business", docTypes: ["Beneficial Ownership Declaration"],
+    where: { ZA: "Signed ownership declaration, checked against CIPC beneficial ownership records", CD: "Signed ownership declaration, checked against the statuts" } },
+  { key: "sanctions", name: "Sanctions", what: "UN, OFAC and South African targeted financial sanctions", auto: true, docTypes: ["Sanctions & PEP Screening Report"] },
+  { key: "pep", name: "PEP screening", what: "Politically exposed persons and relevant associates", auto: true, docTypes: [] },
+  { key: "tax", name: "Tax compliance", what: "Tax registration and tax compliance evidence", docTypes: ["Numéro Impôt (Tax ID) Certificate", "Tax Compliance Status (SARS TCS / DGI)"],
+    where: { ZA: "SARS Tax Compliance Status (TCS) PIN verified on SARS eFiling", CD: "Numéro Impôt (NIF) certificate and tax clearance from the DGI" } },
+  { key: "licences", name: "Licences", what: "Business and industry operating permits", docTypes: ["Business / Industry Licence", "Medical Supply Import Permit", "Safety Certification", "Vehicle Roadworthiness (Contrôle Technique)"],
+    where: { ZA: "Municipal, industry or sector permits that apply to this vendor", CD: "Sector permits that apply to this vendor (transport, import, mining, health)" } },
+  { key: "insurance", name: "Insurance", what: "Policy documents, coverage and expiry dates", docTypes: ["Insurance Policy (Liability / Cover)", "Vehicle Insurance (Assurance Véhicule)"],
+    where: { ZA: "Policy schedule: insurer, cover amount, expiry date", CD: "Policy schedule: insurer, cover amount, expiry date" } },
+];
+
+const CHECK_STATUS = {
+  not_started: { label: "Not started", color: "#8A8272" },
+  pending: { label: "In progress", color: STAMP_AMBER },
+  verified: { label: "Verified", color: STAMP_GREEN },
+  flagged: { label: "Flagged", color: STAMP_RED },
+  expired: { label: "Expired", color: STAMP_RED },
+};
+
+// One module's effective status for one vendor: { status, detail }
+function moduleState(v, m) {
+  const rec = (v.checks || {})[m.key] || null;
+  const docs = (v.documents || []).filter((d) => m.docTypes.includes(d.type));
+  const latest = docs.map((d) => d.expiryDate).filter(Boolean).sort().pop() || null;
+  const docLine = docs.length ? `${docs.length} document${docs.length > 1 ? "s" : ""} on file${latest ? `, valid to ${latest}` : ""}` : "No document on file";
+
+  if (m.key === "sanctions") {
+    const s = v.sanctionsStatus || "not_screened";
+    if (s === "match" || s === "review") return { status: "flagged", detail: SCREEN_STATUS[s].label };
+    if (s === "clear") {
+      if (v.amlScreenedAt && daysUntil(v.amlScreenedAt) < -90) return { status: "expired", detail: `Last screened ${v.amlScreenedAt} (older than 90 days)` };
+      return { status: "verified", detail: `Clear on UN, OFAC and SA FIC${v.amlScreenedAt ? `, screened ${v.amlScreenedAt}` : ""}` };
+    }
+    return { status: "not_started", detail: "Not screened yet. Use the screening button in the AML panel." };
+  }
+  if (m.key === "pep") {
+    const p = v.pepStatus || "not_screened";
+    const decl = v.pepDeclaration || "none";
+    if (p === "match" || decl === "declared_pep") return { status: "flagged", detail: decl === "declared_pep" ? "Vendor declares a PEP connection" : "PEP match found" };
+    if (p === "clear" && decl === "declared_no") return { status: "verified", detail: "Self-declaration collected and manual check clear" };
+    if (p === "clear" || decl === "declared_no") return { status: "pending", detail: p === "clear" ? "Manual check clear, self-declaration missing" : "Self-declaration collected, manual check missing" };
+    return { status: "not_started", detail: "No self-declaration or manual check yet" };
+  }
+
+  let status = rec ? rec.status : docs.length ? "pending" : "not_started";
+  if (m.key === "ownership" && !rec && (v.beneficialOwners || "").trim()) status = "pending";
+  const today = new Date().toISOString().slice(0, 10);
+  const until = rec && rec.validUntil ? rec.validUntil : null;
+  if (status === "verified" && ((until && until < today) || (docs.length && latest && latest < today))) status = "expired";
+  if (!rec && docs.length && latest && latest < today) status = "expired";
+  const bits = [];
+  if (rec && rec.reference) bits.push(`Ref ${rec.reference}`);
+  if (rec && rec.verifiedAt) bits.push(`checked ${rec.verifiedAt.slice(0, 10)}${rec.verifiedBy ? ` by ${rec.verifiedBy.split("@")[0]}` : ""}`);
+  if (m.key === "ownership") bits.push(`${ownerNames(v.beneficialOwners).length} owner(s) declared`);
+  if (m.docTypes.length) bits.push(docLine);
+  return { status, detail: bits.join(" · ") };
+}
+
+function score360(v) {
+  const states = MODULES.map((m) => moduleState(v, m).status);
+  const verified = states.filter((s) => s === "verified").length;
+  const issues = states.filter((s) => s === "flagged" || s === "expired").length;
+  return { verified, total: MODULES.length, issues };
+}
+
 function csvCell(x) {
   const t = x === null || x === undefined ? "" : String(x);
   return `"${t.replace(/"/g, '""')}"`;
@@ -185,13 +263,15 @@ function csvCell(x) {
 
 // Opens directly in Excel (UTF-8 BOM keeps French accents intact)
 function exportExcel(vendors) {
-  const head = ["Vendor","Country","Category","Contact","Vendor status","AML risk","PEP declaration","PEP check","Sanctions","Last screened","Beneficial owners","AML flags","Document","Issue date","Expiry date","Days left","Expiry status","Review status","Reviewed by","Reviewed at","File link"];
+  const head = ["Vendor","Country","Category","Contact","Vendor status","AML risk","PEP declaration","PEP check","Sanctions","Last screened","Beneficial owners","AML flags","360 verified (of 8)","360 modules","Document","Issue date","Expiry date","Days left","Expiry status","Review status","Reviewed by","Reviewed at","File link"];
   const rows = [head];
   vendors.forEach((v) => {
     const base = [v.name, countryMeta(v.country).label, v.category, v.contact, STATUS_META[vendorStatus(v)].label,
       AML_RISK[v.amlRisk || "unrated"].label, PEP_DECL[v.pepDeclaration || "none"].label, SCREEN_STATUS[v.pepStatus || "not_screened"].label,
       SCREEN_STATUS[v.sanctionsStatus || "not_screened"].label, v.amlScreenedAt || "", v.beneficialOwners || "",
-      amlFlags(v).map((f) => f.text).join("; ")];
+      amlFlags(v).map((f) => f.text).join("; "),
+      `${score360(v).verified}/${MODULES.length}`,
+      MODULES.map((m) => `${m.name}: ${CHECK_STATUS[moduleState(v, m).status].label}`).join("; ")];
     if (!v.documents.length) rows.push([...base, "", "", "", "", "", "", "", "", ""]);
     v.documents.forEach((d) => rows.push([...base, d.type, d.issueDate, d.expiryDate, daysUntil(d.expiryDate),
       STATUS_META[docStatus(d)].label, d.reviewStatus || "pending", d.reviewedBy || "", d.reviewedAt ? d.reviewedAt.slice(0, 10) : "", d.fileUrl || ""]));
@@ -287,12 +367,13 @@ async function exportReportPdf(vendors) {
   autoTable(doc, {
     ...PDF_TABLE_STYLE,
     startY: 46,
-    head: [["Vendor", "Country", "Category", "Status", "AML flags"]],
+    head: [["Vendor", "Country", "Category", "Status", "360", "AML flags"]],
     body: vendors.map((v) => [
       v.name,
       countryMeta(v.country).label,
       v.category,
       STATUS_META[vendorStatus(v)].label,
+      `${score360(v).verified}/${MODULES.length}`,
       amlFlags(v).map((f) => f.text).join("; ") || "None",
     ]),
   });
@@ -349,9 +430,20 @@ async function exportPassportPdf(vendor) {
     });
   }
 
+  const sc = score360(vendor);
   autoTable(doc, {
     ...PDF_TABLE_STYLE,
     startY: y + 8,
+    head: [[`CompliSure 360 (${sc.verified}/${sc.total} verified)`, "Status", "Detail"]],
+    body: MODULES.map((m) => {
+      const s = moduleState(vendor, m);
+      return [m.name, CHECK_STATUS[s.status].label, s.detail];
+    }),
+  });
+
+  autoTable(doc, {
+    ...PDF_TABLE_STYLE,
+    startY: doc.lastAutoTable.finalY + 8,
     head: [["Document", "Issued", "Expires", "Days left", "Expiry status", "Review"]],
     body: vendor.documents.length ? docTableRows(vendor) : [["No documents on file", "", "", "", "", ""]],
   });
@@ -823,7 +915,7 @@ function AmlPanel({ vendor, onSave, onScreen, screening, screenResult }) {
   );
 }
 
-function PassportDetail({ vendor, onBack, onAddDocument, onRemoveDocument, onReviewDocument, onSaveAml, onScreen, screening, screenResult, onUpdate, onDelete }) {
+function PassportDetail({ vendor, onBack, onAddDocument, onRemoveDocument, onReviewDocument, onSaveAml, onSaveCheck, onScreen, screening, screenResult, onUpdate, onDelete }) {
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -935,6 +1027,12 @@ function PassportDetail({ vendor, onBack, onAddDocument, onRemoveDocument, onRev
               </div>
 
               <AmlPanel key={vendor.id + (vendor.amlScreenedAt || "") + (vendor.amlRisk || "")} vendor={vendor} onSave={onSaveAml} onScreen={onScreen} screening={screening} screenResult={screenResult} />
+
+              <Panel360
+                key={`${vendor.id}-360-${vendor.sanctionsStatus || ""}-${vendor.pepStatus || ""}-${vendor.pepDeclaration || ""}-${Object.values(vendor.checks || {}).map((c) => c.status + (c.verifiedAt || "")).join("")}`}
+                vendor={vendor}
+                onSaveCheck={onSaveCheck}
+              />
             </>
           )}
 
@@ -1034,6 +1132,124 @@ function PassportDetail({ vendor, onBack, onAddDocument, onRemoveDocument, onRev
   );
 }
 
+// ---- CompliSure 360 panel ---------------------------------------------------
+function Panel360({ vendor, onSaveCheck }) {
+  const [openKey, setOpenKey] = useState(null);
+  const [form, setForm] = useState({ status: "pending", reference: "", source: "", validUntil: "", notes: "" });
+  const sc = score360(vendor);
+  const field = { fontFamily: DATA_FONT, fontSize: 12, border: `1px solid ${GOLD}`, backgroundColor: "#fff", padding: "4px 6px", width: "100%" };
+  const label = { fontFamily: DATA_FONT, fontSize: 10, color: "#6B6250" };
+
+  function startEdit(m) {
+    const rec = (vendor.checks || {})[m.key];
+    setForm({
+      status: rec ? rec.status : "pending",
+      reference: rec ? rec.reference || "" : "",
+      source: rec ? rec.source || "" : "",
+      validUntil: rec ? rec.validUntil || "" : "",
+      notes: rec ? rec.notes || "" : "",
+    });
+    setOpenKey(m.key);
+  }
+
+  async function save(m) {
+    await onSaveCheck(vendor.id, m.key, {
+      status: form.status,
+      reference: form.reference.trim(),
+      source: form.source.trim(),
+      validUntil: form.validUntil || null,
+      notes: form.notes.trim(),
+    });
+    setOpenKey(null);
+  }
+
+  return (
+    <div className="mt-8 pt-5" style={{ borderTop: `1px dashed ${GOLD}` }}>
+      <div className="flex items-center justify-between mb-1">
+        <span className="flex items-center gap-2" style={{ fontFamily: DATA_FONT, fontSize: 11, letterSpacing: 2, color: "#6B6250" }}>
+          <ShieldCheck size={14} /> COMPLISURE 360
+        </span>
+        <b style={{ fontFamily: DATA_FONT, fontSize: 12, color: sc.issues ? STAMP_RED : sc.verified === sc.total ? STAMP_GREEN : STAMP_AMBER }}>
+          {sc.verified}/{sc.total} VERIFIED{sc.issues ? ` · ${sc.issues} ISSUE${sc.issues > 1 ? "S" : ""}` : ""}
+        </b>
+      </div>
+      <div style={{ fontFamily: DATA_FONT, fontSize: 10, color: "#8A8272", marginBottom: 8 }}>
+        Eight checks per vendor. A person verifies each one; CompliSure keeps the reference, evidence and expiry.
+      </div>
+
+      <div className="space-y-3">
+        {MODULES.map((m, i) => {
+          const s = moduleState(vendor, m);
+          const cs = CHECK_STATUS[s.status];
+          const where = m.where ? m.where[vendor.country] || m.where.ZA : null;
+          return (
+            <div key={m.key} style={{ fontFamily: DATA_FONT, fontSize: 12, color: INK_TEXT, borderBottom: `1px solid ${PAPER_LINE}`, paddingBottom: 8 }}>
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <b>{i + 1}. {m.name}</b>
+                  <div style={{ color: "#8A8272", fontSize: 10 }}>{m.what}</div>
+                </div>
+                <span style={{ border: `1px solid ${cs.color}`, color: cs.color, fontSize: 10, fontWeight: 700, borderRadius: 999, padding: "1px 8px", whiteSpace: "nowrap" }}>
+                  {cs.label.toUpperCase()}
+                </span>
+              </div>
+              <div style={{ fontSize: 11, marginTop: 3 }}>{s.detail}</div>
+
+              {m.auto ? (
+                <div className="no-print" style={{ color: "#8A8272", fontSize: 10, marginTop: 2 }}>
+                  Updated from the AML & KYC panel above.
+                </div>
+              ) : openKey === m.key ? (
+                <div className="no-print space-y-2 mt-2 p-2" style={{ border: `1px dashed ${GOLD}` }}>
+                  {where && <div style={{ color: "#6B6250", fontSize: 10 }}>Where to check: {where}</div>}
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label style={label}>STATUS</label>
+                      <select value={form.status} onChange={(e) => setForm({ ...form, status: e.target.value })} style={field}>
+                        <option value="not_started">Not started</option>
+                        <option value="pending">In progress</option>
+                        <option value="verified">Verified</option>
+                        <option value="flagged">Flagged (problem found)</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label style={label}>VALID UNTIL (optional)</label>
+                      <input type="date" value={form.validUntil} onChange={(e) => setForm({ ...form, validUntil: e.target.value })} style={field} />
+                    </div>
+                    <div>
+                      <label style={label}>REFERENCE (number / PIN)</label>
+                      <input value={form.reference} onChange={(e) => setForm({ ...form, reference: e.target.value })} style={field} />
+                    </div>
+                    <div>
+                      <label style={label}>CHECKED WITH</label>
+                      <input value={form.source} onChange={(e) => setForm({ ...form, source: e.target.value })} placeholder="e.g. CIPC search" style={field} />
+                    </div>
+                  </div>
+                  <div>
+                    <label style={label}>NOTES</label>
+                    <textarea rows={2} value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} style={field} />
+                  </div>
+                  <div className="flex gap-2">
+                    <button onClick={() => save(m)} className="px-3 py-1.5 rounded" style={{ backgroundColor: INK, color: PAPER, fontFamily: DATA_FONT, fontSize: 11 }}>SAVE CHECK</button>
+                    <button onClick={() => setOpenKey(null)} className="px-3 py-1.5 rounded" style={{ border: `1px solid ${GOLD}`, color: GOLD, fontFamily: DATA_FONT, fontSize: 11 }}>CANCEL</button>
+                  </div>
+                </div>
+              ) : (
+                <button onClick={() => startEdit(m)} className="no-print flex items-center gap-1 mt-1" style={{ color: GOLD, fontFamily: DATA_FONT, fontSize: 11 }}>
+                  <Pencil size={11} /> RECORD CHECK
+                </button>
+              )}
+              {!m.auto && (vendor.checks || {})[m.key]?.notes && openKey !== m.key && (
+                <div style={{ color: "#6B6250", fontSize: 10, marginTop: 2 }}>Note: {(vendor.checks || {})[m.key].notes}</div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 // ---- Vendor Cover Card ----------------------------------------------------
 function VendorCover({ vendor, onOpen }) {
   const status = vendorStatus(vendor);
@@ -1060,6 +1276,9 @@ function VendorCover({ vendor, onOpen }) {
               AML
             </span>
           )}
+          <span title="CompliSure 360: verified modules" style={{ fontFamily: DATA_FONT, fontSize: 9, fontWeight: 700, color: GOLD_LIGHT, border: `1px solid ${GOLD_LIGHT}`, borderRadius: 4, padding: "0 4px" }}>
+            360 · {score360(vendor).verified}/{MODULES.length}
+          </span>
           <span
             className="w-2.5 h-2.5 rounded-full"
             style={{ backgroundColor: meta.color }}
@@ -1415,7 +1634,26 @@ export default function VendorCompliancePassport() {
       return;
     }
 
+    // CompliSure 360 records (if the table is not created yet, the panel simply starts empty)
+    const checksByVendor = {};
+    const { data: checkRows, error: checkErr } = await supabase
+      .from("vendor_360_checks")
+      .select("vendor_id, module, status, reference, source, valid_until, notes, verified_by, verified_at");
+    if (checkErr) console.error("CompliSure 360 records not loaded:", checkErr);
+    (checkRows || []).forEach((c) => {
+      (checksByVendor[c.vendor_id] = checksByVendor[c.vendor_id] || {})[c.module] = {
+        status: c.status,
+        reference: c.reference,
+        source: c.source,
+        validUntil: c.valid_until,
+        notes: c.notes,
+        verifiedBy: c.verified_by,
+        verifiedAt: c.verified_at,
+      };
+    });
+
     const mapped = (data || []).map((v) => ({
+      checks: checksByVendor[v.id] || {},
       id: v.id,
       name: v.name,
       category: v.category,
@@ -1567,6 +1805,42 @@ export default function VendorCompliancePassport() {
     setVendors((vs) => vs.map((v) => (v.id === id ? { ...v, ...a } : v)));
     const v = vendors.find((x) => x.id === id);
     logAudit("AML_UPDATED", `${v?.name} — risk ${a.amlRisk}, PEP ${a.pepStatus}, sanctions ${a.sanctionsStatus}`);
+  }
+
+  async function saveCheck(vendorId, moduleKey, c) {
+    const now = new Date().toISOString();
+    const by = session?.user?.email || null;
+    const { error } = await supabase.from("vendor_360_checks").upsert(
+      {
+        org_id: orgId,
+        vendor_id: vendorId,
+        module: moduleKey,
+        status: c.status,
+        reference: c.reference,
+        source: c.source,
+        valid_until: c.validUntil,
+        notes: c.notes,
+        verified_by: by,
+        verified_at: now,
+        updated_at: now,
+      },
+      { onConflict: "vendor_id,module" }
+    );
+    if (error) {
+      console.error("Failed to save 360 check:", error);
+      alert("Could not save this check. Make sure the CompliSure 360 SQL has been run in Supabase.");
+      return;
+    }
+    setVendors((vs) =>
+      vs.map((v) =>
+        v.id === vendorId
+          ? { ...v, checks: { ...(v.checks || {}), [moduleKey]: { status: c.status, reference: c.reference, source: c.source, validUntil: c.validUntil, notes: c.notes, verifiedBy: by, verifiedAt: now } } }
+          : v
+      )
+    );
+    const v = vendors.find((x) => x.id === vendorId);
+    const m = MODULES.find((x) => x.key === moduleKey);
+    logAudit("COMPLISURE360_CHECK", `${v?.name} — ${m?.name}: ${CHECK_STATUS[c.status]?.label}${c.reference ? ` (ref ${c.reference})` : ""}`);
   }
 
   async function screenVendor(vendor) {
@@ -2007,6 +2281,7 @@ export default function VendorCompliancePassport() {
             onRemoveDocument={removeDocument}
             onReviewDocument={reviewDocument}
             onSaveAml={saveAml}
+            onSaveCheck={saveCheck}
             onScreen={screenVendor}
             screening={screeningId === selected.id}
             screenResult={screenResults[selected.id]}
