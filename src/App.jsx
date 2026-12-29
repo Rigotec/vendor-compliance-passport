@@ -27,6 +27,7 @@ import {
   FileSpreadsheet,
   Scale,
   Check,
+  Flag,
 } from "lucide-react";
 
 // ---- Design tokens -----------------------------------------------------
@@ -249,6 +250,53 @@ function moduleState(v, m) {
   return { status, detail: bits.join(" · ") };
 }
 
+// ---- Findings: every problem tracked to closure ------------------------------
+const FINDING_STATUS = {
+  open: { label: "Open", color: STAMP_AMBER },
+  in_progress: { label: "In progress", color: STAMP_AMBER },
+  closed: { label: "Closed", color: STAMP_GREEN },
+};
+const ESCALATE_AFTER = 2; // extensions before a finding is flagged for escalation
+
+function mapFinding(r) {
+  return {
+    id: r.id,
+    title: r.title,
+    module: r.module || "",
+    owner: r.owner || "",
+    dueDate: r.due_date || "",
+    originalDueDate: r.original_due_date || "",
+    extensions: r.extensions || 0,
+    extensionLog: r.extension_log || "",
+    status: r.status || "open",
+    closureNote: r.closure_note || "",
+    createdBy: r.created_by || "",
+    createdAt: r.created_at || "",
+    closedAt: r.closed_at || "",
+    closedBy: r.closed_by || "",
+  };
+}
+
+function findingState(f) {
+  const today = new Date().toISOString().slice(0, 10);
+  const isOpen = f.status !== "closed";
+  const late = isOpen && f.dueDate && f.dueDate < today;
+  const daysLate = late ? Math.round((new Date(today) - new Date(f.dueDate)) / 86400000) : 0;
+  return { isOpen, late, daysLate, escalate: isOpen && (f.extensions || 0) >= ESCALATE_AFTER };
+}
+
+function findingCounts(v) {
+  const list = v.findings || [];
+  let open = 0, overdue = 0, escalated = 0;
+  list.forEach((f) => {
+    const s = findingState(f);
+    if (s.isOpen) open += 1;
+    if (s.late) overdue += 1;
+    if (s.escalate) escalated += 1;
+  });
+  return { open, overdue, escalated };
+}
+
 function score360(v) {
   const states = MODULES.map((m) => moduleState(v, m).status);
   const verified = states.filter((s) => s === "verified").length;
@@ -263,7 +311,7 @@ function csvCell(x) {
 
 // Opens directly in Excel (UTF-8 BOM keeps French accents intact)
 function exportExcel(vendors) {
-  const head = ["Vendor","Country","Category","Contact","Vendor status","AML risk","PEP declaration","PEP check","Sanctions","Last screened","Beneficial owners","AML flags","360 verified (of 8)","360 modules","Document","Issue date","Expiry date","Days left","Expiry status","Review status","Reviewed by","Reviewed at","File link"];
+  const head = ["Vendor","Country","Category","Contact","Vendor status","AML risk","PEP declaration","PEP check","Sanctions","Last screened","Beneficial owners","AML flags","360 verified (of 8)","360 modules","Open findings","Document","Issue date","Expiry date","Days left","Expiry status","Review status","Reviewed by","Reviewed at","File link"];
   const rows = [head];
   vendors.forEach((v) => {
     const base = [v.name, countryMeta(v.country).label, v.category, v.contact, STATUS_META[vendorStatus(v)].label,
@@ -271,7 +319,8 @@ function exportExcel(vendors) {
       SCREEN_STATUS[v.sanctionsStatus || "not_screened"].label, v.amlScreenedAt || "", v.beneficialOwners || "",
       amlFlags(v).map((f) => f.text).join("; "),
       `${score360(v).verified}/${MODULES.length}`,
-      MODULES.map((m) => `${m.name}: ${CHECK_STATUS[moduleState(v, m).status].label}`).join("; ")];
+      MODULES.map((m) => `${m.name}: ${CHECK_STATUS[moduleState(v, m).status].label}`).join("; "),
+      (() => { const c = findingCounts(v); return c.open ? `${c.open} open, ${c.overdue} overdue, ${c.escalated} escalated` : "None"; })()];
     if (!v.documents.length) rows.push([...base, "", "", "", "", "", "", "", "", ""]);
     v.documents.forEach((d) => rows.push([...base, d.type, d.issueDate, d.expiryDate, daysUntil(d.expiryDate),
       STATUS_META[docStatus(d)].label, d.reviewStatus || "pending", d.reviewedBy || "", d.reviewedAt ? d.reviewedAt.slice(0, 10) : "", d.fileUrl || ""]));
@@ -440,6 +489,18 @@ async function exportPassportPdf(vendor) {
       return [m.name, CHECK_STATUS[s.status].label, s.detail];
     }),
   });
+
+  if ((vendor.findings || []).length) {
+    autoTable(doc, {
+      ...PDF_TABLE_STYLE,
+      startY: doc.lastAutoTable.finalY + 8,
+      head: [["Finding", "Owner", "Due", "Extended", "Status"]],
+      body: vendor.findings.map((f) => {
+        const s = findingState(f);
+        return [f.title, f.owner || "-", f.dueDate || "-", f.extensions ? `${f.extensions}x${s.escalate ? " (ESCALATE)" : ""}` : "-", s.late ? `${FINDING_STATUS[f.status].label} - OVERDUE ${s.daysLate}d` : FINDING_STATUS[f.status].label];
+      }),
+    });
+  }
 
   autoTable(doc, {
     ...PDF_TABLE_STYLE,
@@ -915,7 +976,7 @@ function AmlPanel({ vendor, onSave, onScreen, screening, screenResult }) {
   );
 }
 
-function PassportDetail({ vendor, onBack, onAddDocument, onRemoveDocument, onReviewDocument, onSaveAml, onSaveCheck, onScreen, screening, screenResult, onUpdate, onDelete }) {
+function PassportDetail({ vendor, onBack, onAddDocument, onRemoveDocument, onReviewDocument, onSaveAml, onSaveCheck, onAddFinding, onUpdateFinding, onScreen, screening, screenResult, onUpdate, onDelete }) {
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -1033,6 +1094,8 @@ function PassportDetail({ vendor, onBack, onAddDocument, onRemoveDocument, onRev
                 vendor={vendor}
                 onSaveCheck={onSaveCheck}
               />
+
+              <FindingsPanel vendor={vendor} onAddFinding={onAddFinding} onUpdateFinding={onUpdateFinding} />
             </>
           )}
 
@@ -1128,6 +1191,179 @@ function PassportDetail({ vendor, onBack, onAddDocument, onRemoveDocument, onRev
           )}
         </div>
       </div>
+    </div>
+  );
+}
+
+// ---- Findings panel -----------------------------------------------------------
+function FindingsPanel({ vendor, onAddFinding, onUpdateFinding }) {
+  const [adding, setAdding] = useState(false);
+  const [form, setForm] = useState({ title: "", owner: "", dueDate: "", module: "" });
+  const [act, setAct] = useState(null); // { id, mode: "extend" | "close", date, note }
+  const [showClosed, setShowClosed] = useState(false);
+  const field = { fontFamily: DATA_FONT, fontSize: 12, border: `1px solid ${GOLD}`, backgroundColor: "#fff", padding: "4px 6px", width: "100%" };
+  const label = { fontFamily: DATA_FONT, fontSize: 10, color: "#6B6250" };
+  const list = vendor.findings || [];
+  const open = list.filter((f) => f.status !== "closed");
+  const closed = list.filter((f) => f.status === "closed");
+  const counts = findingCounts(vendor);
+
+  async function add() {
+    if (!form.title.trim() || !form.dueDate) {
+      alert("Please enter what the problem is and a due date.");
+      return;
+    }
+    await onAddFinding(vendor.id, { ...form, title: form.title.trim(), owner: form.owner.trim() });
+    setForm({ title: "", owner: "", dueDate: "", module: "" });
+    setAdding(false);
+  }
+
+  async function submitAct(f) {
+    if (act.mode === "extend") {
+      if (!act.date || act.date <= (f.dueDate || "")) {
+        alert("Choose a new due date later than the current one.");
+        return;
+      }
+      if (!act.note.trim()) {
+        alert("Please give a reason for the extension.");
+        return;
+      }
+      await onUpdateFinding(vendor.id, f, { type: "extend", date: act.date, note: act.note.trim() });
+    } else {
+      if (!act.note.trim()) {
+        alert("Please describe how this was resolved.");
+        return;
+      }
+      await onUpdateFinding(vendor.id, f, { type: "close", note: act.note.trim() });
+    }
+    setAct(null);
+  }
+
+  function row(f) {
+    const s = findingState(f);
+    const st = FINDING_STATUS[f.status] || FINDING_STATUS.open;
+    const mod = MODULES.find((m) => m.key === f.module);
+    return (
+      <div key={f.id} style={{ fontFamily: DATA_FONT, fontSize: 12, color: INK_TEXT, borderBottom: `1px solid ${PAPER_LINE}`, paddingBottom: 8 }}>
+        <div className="flex items-start justify-between gap-2">
+          <b>{f.title}</b>
+          <span style={{ border: `1px solid ${s.late ? STAMP_RED : st.color}`, color: s.late ? STAMP_RED : st.color, fontSize: 10, fontWeight: 700, borderRadius: 999, padding: "1px 8px", whiteSpace: "nowrap" }}>
+            {s.late ? `OVERDUE ${s.daysLate}D` : st.label.toUpperCase()}
+          </span>
+        </div>
+        <div style={{ fontSize: 11, color: "#6B6250", marginTop: 2 }}>
+          {mod ? `${mod.name} · ` : ""}Owner: {f.owner || "not assigned"} · Due {f.dueDate || "-"}
+          {f.extensions ? ` · extended ${f.extensions}x (first due ${f.originalDueDate})` : ""}
+        </div>
+        {s.escalate && (
+          <div style={{ color: STAMP_RED, fontSize: 11, fontWeight: 700, marginTop: 2 }}>
+            ESCALATE: the deadline has been extended {f.extensions} times. Report this to management.
+          </div>
+        )}
+        {f.extensionLog && <div style={{ fontSize: 10, color: "#8A8272", marginTop: 2, whiteSpace: "pre-line" }}>{f.extensionLog}</div>}
+        {f.status === "closed" && (
+          <div style={{ fontSize: 11, marginTop: 2 }}>
+            Closed {f.closedAt ? f.closedAt.slice(0, 10) : ""}{f.closedBy ? ` by ${f.closedBy.split("@")[0]}` : ""}: {f.closureNote}
+          </div>
+        )}
+
+        {f.status !== "closed" && act?.id !== f.id && (
+          <div className="no-print flex flex-wrap gap-3 mt-1" style={{ fontSize: 11 }}>
+            {f.status === "open" && (
+              <button onClick={() => onUpdateFinding(vendor.id, f, { type: "start" })} style={{ color: GOLD }}>START WORK</button>
+            )}
+            <button onClick={() => setAct({ id: f.id, mode: "extend", date: "", note: "" })} style={{ color: GOLD }}>EXTEND DUE DATE</button>
+            <button onClick={() => setAct({ id: f.id, mode: "close", date: "", note: "" })} style={{ color: STAMP_GREEN, fontWeight: 700 }}>CLOSE</button>
+          </div>
+        )}
+
+        {act?.id === f.id && (
+          <div className="no-print space-y-2 mt-2 p-2" style={{ border: `1px dashed ${GOLD}` }}>
+            {act.mode === "extend" && (
+              <div>
+                <label style={label}>NEW DUE DATE</label>
+                <input type="date" value={act.date} onChange={(e) => setAct({ ...act, date: e.target.value })} style={field} />
+              </div>
+            )}
+            <div>
+              <label style={label}>{act.mode === "extend" ? "REASON FOR EXTENSION" : "HOW WAS IT RESOLVED?"}</label>
+              <textarea rows={2} value={act.note} onChange={(e) => setAct({ ...act, note: e.target.value })} style={field} />
+            </div>
+            <div className="flex gap-2">
+              <button onClick={() => submitAct(f)} className="px-3 py-1.5 rounded" style={{ backgroundColor: INK, color: PAPER, fontFamily: DATA_FONT, fontSize: 11 }}>
+                {act.mode === "extend" ? "SAVE EXTENSION" : "CLOSE FINDING"}
+              </button>
+              <button onClick={() => setAct(null)} className="px-3 py-1.5 rounded" style={{ border: `1px solid ${GOLD}`, color: GOLD, fontFamily: DATA_FONT, fontSize: 11 }}>CANCEL</button>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className="mt-8 pt-5" style={{ borderTop: `1px dashed ${GOLD}` }}>
+      <div className="flex items-center justify-between mb-1">
+        <span className="flex items-center gap-2" style={{ fontFamily: DATA_FONT, fontSize: 11, letterSpacing: 2, color: "#6B6250" }}>
+          <Flag size={14} /> FINDINGS
+        </span>
+        <b style={{ fontFamily: DATA_FONT, fontSize: 12, color: counts.overdue || counts.escalated ? STAMP_RED : counts.open ? STAMP_AMBER : STAMP_GREEN }}>
+          {counts.open ? `${counts.open} OPEN${counts.overdue ? ` · ${counts.overdue} OVERDUE` : ""}${counts.escalated ? ` · ${counts.escalated} ESCALATE` : ""}` : "NONE OPEN"}
+        </b>
+      </div>
+      <div style={{ fontFamily: DATA_FONT, fontSize: 10, color: "#8A8272", marginBottom: 8 }}>
+        Every problem gets an owner and a due date, and stays here until it is closed.
+      </div>
+
+      <div className="space-y-3">
+        {open.length === 0 && !adding && (
+          <div style={{ fontFamily: DATA_FONT, fontSize: 11, color: "#6B6250" }}>No open findings for this vendor.</div>
+        )}
+        {open.map(row)}
+      </div>
+
+      {adding ? (
+        <div className="no-print space-y-2 mt-3 p-2" style={{ border: `1px dashed ${GOLD}` }}>
+          <div>
+            <label style={label}>WHAT IS THE PROBLEM?</label>
+            <input value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} placeholder="e.g. Insurance policy expired" style={field} />
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label style={label}>OWNER (who fixes it)</label>
+              <input value={form.owner} onChange={(e) => setForm({ ...form, owner: e.target.value })} placeholder="name or email" style={field} />
+            </div>
+            <div>
+              <label style={label}>DUE DATE</label>
+              <input type="date" value={form.dueDate} onChange={(e) => setForm({ ...form, dueDate: e.target.value })} style={field} />
+            </div>
+          </div>
+          <div>
+            <label style={label}>RELATED CHECK (optional)</label>
+            <select value={form.module} onChange={(e) => setForm({ ...form, module: e.target.value })} style={field}>
+              <option value="">None</option>
+              {MODULES.map((m) => <option key={m.key} value={m.key}>{m.name}</option>)}
+            </select>
+          </div>
+          <div className="flex gap-2">
+            <button onClick={add} className="px-3 py-1.5 rounded" style={{ backgroundColor: INK, color: PAPER, fontFamily: DATA_FONT, fontSize: 11 }}>OPEN FINDING</button>
+            <button onClick={() => setAdding(false)} className="px-3 py-1.5 rounded" style={{ border: `1px solid ${GOLD}`, color: GOLD, fontFamily: DATA_FONT, fontSize: 11 }}>CANCEL</button>
+          </div>
+        </div>
+      ) : (
+        <button onClick={() => setAdding(true)} className="no-print flex items-center gap-1 mt-3" style={{ color: GOLD, fontFamily: DATA_FONT, fontSize: 11 }}>
+          <Plus size={11} /> OPEN A FINDING
+        </button>
+      )}
+
+      {closed.length > 0 && (
+        <div className="mt-3">
+          <button onClick={() => setShowClosed(!showClosed)} className="no-print" style={{ color: "#6B6250", fontFamily: DATA_FONT, fontSize: 11 }}>
+            {showClosed ? "HIDE" : "SHOW"} CLOSED ({closed.length})
+          </button>
+          {showClosed && <div className="space-y-3 mt-2">{closed.map(row)}</div>}
+        </div>
+      )}
     </div>
   );
 }
@@ -1652,7 +1888,19 @@ export default function VendorCompliancePassport() {
       };
     });
 
+    // Findings (if the table is not created yet, the list simply starts empty)
+    const findingsByVendor = {};
+    const { data: findingRows, error: findingErr } = await supabase
+      .from("vendor_findings")
+      .select("*")
+      .order("created_at", { ascending: true });
+    if (findingErr) console.error("Findings not loaded:", findingErr);
+    (findingRows || []).forEach((r) => {
+      (findingsByVendor[r.vendor_id] = findingsByVendor[r.vendor_id] || []).push(mapFinding(r));
+    });
+
     const mapped = (data || []).map((v) => ({
+      findings: findingsByVendor[v.id] || [],
       checks: checksByVendor[v.id] || {},
       id: v.id,
       name: v.name,
@@ -1805,6 +2053,63 @@ export default function VendorCompliancePassport() {
     setVendors((vs) => vs.map((v) => (v.id === id ? { ...v, ...a } : v)));
     const v = vendors.find((x) => x.id === id);
     logAudit("AML_UPDATED", `${v?.name} — risk ${a.amlRisk}, PEP ${a.pepStatus}, sanctions ${a.sanctionsStatus}`);
+  }
+
+  async function addFinding(vendorId, f) {
+    const by = session?.user?.email || null;
+    const { data, error } = await supabase
+      .from("vendor_findings")
+      .insert({
+        org_id: orgId,
+        vendor_id: vendorId,
+        title: f.title,
+        module: f.module || "",
+        owner: f.owner || "",
+        due_date: f.dueDate,
+        original_due_date: f.dueDate,
+        extensions: 0,
+        status: "open",
+        created_by: by,
+      })
+      .select("*")
+      .single();
+    if (error) {
+      console.error("Failed to open finding:", error);
+      alert("Could not save this finding. Make sure the Findings SQL has been run in Supabase.");
+      return;
+    }
+    setVendors((vs) => vs.map((v) => (v.id === vendorId ? { ...v, findings: [...(v.findings || []), mapFinding(data)] } : v)));
+    const v = vendors.find((x) => x.id === vendorId);
+    logAudit("FINDING_OPENED", `${v?.name} — ${f.title} (owner ${f.owner || "not assigned"}, due ${f.dueDate})`);
+  }
+
+  async function updateFinding(vendorId, f, action) {
+    const by = session?.user?.email || null;
+    const now = new Date().toISOString();
+    const v = vendors.find((x) => x.id === vendorId);
+    let patch, auditAction, auditText;
+    if (action.type === "start") {
+      patch = { status: "in_progress" };
+      auditAction = "FINDING_STARTED";
+      auditText = `${v?.name} — ${f.title}: work started`;
+    } else if (action.type === "extend") {
+      const line = `${now.slice(0, 10)}: due date moved ${f.dueDate} to ${action.date}. Reason: ${action.note}${by ? ` (${by.split("@")[0]})` : ""}`;
+      patch = { due_date: action.date, extensions: (f.extensions || 0) + 1, extension_log: f.extensionLog ? `${f.extensionLog}\n${line}` : line };
+      auditAction = "FINDING_EXTENDED";
+      auditText = `${v?.name} — ${f.title}: due ${f.dueDate} to ${action.date} (extension ${(f.extensions || 0) + 1}). Reason: ${action.note}`;
+    } else {
+      patch = { status: "closed", closure_note: action.note, closed_at: now, closed_by: by };
+      auditAction = "FINDING_CLOSED";
+      auditText = `${v?.name} — ${f.title}: ${action.note}`;
+    }
+    const { data, error } = await supabase.from("vendor_findings").update(patch).eq("id", f.id).select("*").single();
+    if (error) {
+      console.error("Failed to update finding:", error);
+      alert("Could not update this finding.");
+      return;
+    }
+    setVendors((vs) => vs.map((x) => (x.id === vendorId ? { ...x, findings: (x.findings || []).map((g) => (g.id === f.id ? mapFinding(data) : g)) } : x)));
+    logAudit(auditAction, auditText);
   }
 
   async function saveCheck(vendorId, moduleKey, c) {
@@ -2004,6 +2309,13 @@ export default function VendorCompliancePassport() {
 
   const pendingReviewCount = vendors.reduce((n, v) => n + v.documents.filter((d) => (d.reviewStatus || "pending") === "pending").length, 0);
   const amlFlagged = vendors.filter((v) => amlFlags(v).some((f) => f.severe));
+  const findingTotals = vendors.reduce(
+    (t, v) => {
+      const c = findingCounts(v);
+      return { open: t.open + c.open, overdue: t.overdue + c.overdue, escalated: t.escalated + c.escalated };
+    },
+    { open: 0, overdue: 0, escalated: 0 }
+  );
 
   if (session === undefined) {
     return (
@@ -2132,8 +2444,15 @@ export default function VendorCompliancePassport() {
               </div>
             )}
 
-            {(pendingReviewCount > 0 || amlFlagged.length > 0) && (
+            {(pendingReviewCount > 0 || amlFlagged.length > 0 || findingTotals.open > 0) && (
               <div className="flex flex-wrap gap-4 mb-6" style={{ fontFamily: DATA_FONT, fontSize: 11 }}>
+                {findingTotals.open > 0 && (
+                  <span style={{ color: findingTotals.overdue || findingTotals.escalated ? "#E5604F" : GOLD_LIGHT }}>
+                    {findingTotals.open} open finding{findingTotals.open === 1 ? "" : "s"}
+                    {findingTotals.overdue > 0 ? ` · ${findingTotals.overdue} overdue` : ""}
+                    {findingTotals.escalated > 0 ? ` · ${findingTotals.escalated} to escalate` : ""}
+                  </span>
+                )}
                 {pendingReviewCount > 0 && (
                   <span style={{ color: GOLD_LIGHT }}>
                     {pendingReviewCount} document{pendingReviewCount === 1 ? "" : "s"} awaiting verification
@@ -2282,6 +2601,8 @@ export default function VendorCompliancePassport() {
             onReviewDocument={reviewDocument}
             onSaveAml={saveAml}
             onSaveCheck={saveCheck}
+            onAddFinding={addFinding}
+            onUpdateFinding={updateFinding}
             onScreen={screenVendor}
             screening={screeningId === selected.id}
             screenResult={screenResults[selected.id]}
